@@ -122,7 +122,7 @@ class LatexParser {
   private depth: number;
 
   constructor(src: string, depth = 0) {
-    this.src = src.trim();
+    this.src = (typeof src === 'string' ? src : String(src ?? '')).trim();
     this.depth = depth;
   }
 
@@ -176,11 +176,21 @@ class LatexParser {
   private readArg(): string {
     this.skipSpaces();
     if (this.eof()) return '<mrow></mrow>';
+    if (this.depth >= MAX_DEPTH) {
+      const rest = this.src.slice(this.pos);
+      this.pos = this.src.length;
+      return `<mtext>${escXml(rest)}</mtext>`;
+    }
     if (this.peek() === '{') {
       const inner = this.readRawBrace();
       return `<mrow>${new LatexParser(inner, this.depth + 1).parseAll()}</mrow>`;
     }
-    return this.parseAtom().xml;
+    this.depth++;
+    try {
+      return this.parseAtom().xml;
+    } finally {
+      this.depth--;
+    }
   }
 
   private readOptionalBracket(): string | null {
@@ -255,6 +265,11 @@ class LatexParser {
   private parseAtom(): {xml: string; isBigOp: boolean} {
     this.skipSpaces();
     if (this.eof()) return {xml: '', isBigOp: false};
+    if (this.depth > MAX_DEPTH) {
+      const rest = this.src.slice(this.pos);
+      this.pos = this.src.length;
+      return {xml: `<mtext>${escXml(rest)}</mtext>`, isBigOp: false};
+    }
     const ch = this.peek();
 
     if (ch === '{') {

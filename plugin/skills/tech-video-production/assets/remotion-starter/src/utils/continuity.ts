@@ -56,20 +56,22 @@ export function computeCameraTransform(
     return {scale: 1, translateX: 0, translateY: 0, transform: 'none'};
   }
 
-  const maxSpan = Math.max(1, durationInFrames - 1);
+  const safeFrame = Number.isFinite(localFrame) ? localFrame : 0;
+  const safeDuration = Number.isFinite(durationInFrames) ? durationInFrames : 1;
+  const maxSpan = Math.max(1, safeDuration - 1);
   const settleSpan =
     typeof camera.settleFrames === 'number' && Number.isFinite(camera.settleFrames) && camera.settleFrames > 0
       ? Math.max(1, Math.min(maxSpan, camera.settleFrames))
       : maxSpan;
-  const rawT = durationInFrames <= 1 ? 1 : clamp01(localFrame / settleSpan);
+  const rawT = safeDuration <= 1 ? 1 : clamp01(safeFrame / settleSpan);
   const eased = camera.easing === 'linear' ? rawT : smoothstep(rawT);
 
-  const fromScale = camera.fromScale ?? 1;
-  const toScale = camera.toScale ?? fromScale;
-  const fromX = camera.fromX ?? 0;
-  const toX = camera.toX ?? fromX;
-  const fromY = camera.fromY ?? 0;
-  const toY = camera.toY ?? fromY;
+  const fromScale = typeof camera.fromScale === 'number' && Number.isFinite(camera.fromScale) ? camera.fromScale : 1;
+  const toScale = typeof camera.toScale === 'number' && Number.isFinite(camera.toScale) ? camera.toScale : fromScale;
+  const fromX = typeof camera.fromX === 'number' && Number.isFinite(camera.fromX) ? camera.fromX : 0;
+  const toX = typeof camera.toX === 'number' && Number.isFinite(camera.toX) ? camera.toX : fromX;
+  const fromY = typeof camera.fromY === 'number' && Number.isFinite(camera.fromY) ? camera.fromY : 0;
+  const toY = typeof camera.toY === 'number' && Number.isFinite(camera.toY) ? camera.toY : fromY;
 
   const scale = fromScale + (toScale - fromScale) * eased;
   const translateX = fromX + (toX - fromX) * eased;
@@ -104,15 +106,16 @@ export function computeTransitionStyle(
     return {opacity: 1, transform: 'none'};
   }
 
-  const safeDuration = Math.max(1, durationInFrames);
+  const safeFrame = Number.isFinite(localFrame) ? localFrame : 0;
+  const safeDuration = Number.isFinite(durationInFrames) ? Math.max(1, durationInFrames) : 1;
   const win = Math.max(1, Math.min(12, Math.floor(safeDuration / 4)));
 
   let opacity = 1;
   let scale = 1;
   let tx = 0;
 
-  if (hasIn && localFrame < win) {
-    const e = smoothstep(localFrame / win);
+  if (hasIn && safeFrame < win) {
+    const e = smoothstep(safeFrame / win);
     opacity *= e;
     if (transitionIn === 'zoom-in') {
       scale *= 0.94 + 0.06 * e;
@@ -121,8 +124,8 @@ export function computeTransitionStyle(
     }
   }
 
-  if (hasOut && localFrame >= safeDuration - win) {
-    const rem = Math.max(0, safeDuration - 1 - localFrame);
+  if (hasOut && safeFrame >= safeDuration - win) {
+    const rem = Math.max(0, safeDuration - 1 - safeFrame);
     const e = smoothstep(rem / win);
     opacity *= e;
     if (transitionOut === 'zoom-out') {

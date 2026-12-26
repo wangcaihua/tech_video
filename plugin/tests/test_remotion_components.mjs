@@ -31,7 +31,6 @@ function findNodeModulesDir() {
       candidates.push(path.dirname(p));
     }
   }
-  candidates.push(path.join(process.cwd(), 'tmp', 'remotion-explainer', 'node_modules'));
   for (const dir of candidates) {
     if (
       fs.existsSync(path.join(dir, 'react')) &&
@@ -52,6 +51,7 @@ let shared;
 let themeMod;
 let ShellHUD;
 let ShotRenderer;
+let resolveCompositionMetadata;
 let TEMPLATE_REGISTRY;
 let renderTemplate;
 
@@ -125,7 +125,7 @@ before(() => {
 export declare function useCurrentFrame(): number;
 export declare function useVideoConfig(): { fps: number; width: number; height: number; durationInFrames: number };
 export declare function interpolate(input: number, inputRange: readonly number[], outputRange: readonly number[], options?: { extrapolateLeft?: string; extrapolateRight?: string }): number;
-export declare function spring(args: { frame: number; fps: number; config?: Record<string, number> }): number;
+export declare function spring(args: { frame: number; fps: number; config?: { damping?: number; stiffness?: number; mass?: number; overshootClamping?: boolean } }): number;
 export declare const AbsoluteFill: React.FC<React.HTMLAttributes<HTMLDivElement>>;
 export declare const Composition: React.FC<any>;
 `,
@@ -135,7 +135,7 @@ export declare const Composition: React.FC<any>;
     `
 const React = require('react');
 
-const state = { frame: 45, fps: 30, width: 1920, height: 1080, durationInFrames: 120 };
+const state = { frame: 45, fps: 30, width: 1920, height: 1080, durationInFrames: 120, springOverride: undefined };
 
 function __setRemotionState(patch) {
   Object.assign(state, patch);
@@ -176,7 +176,9 @@ function interpolate(input, inputRange, outputRange, options = {}) {
   return y0 + t * (y1 - y0);
 }
 
-function spring({ frame, fps = 30 }) {
+function spring(args) {
+  if (typeof state.springOverride === 'function') return state.springOverride(args);
+  const { frame, fps = 30 } = args;
   if (frame <= 0) return 0;
   const dur = Math.max(1, Math.round(fps * 0.5));
   if (frame >= dur) return 1;
@@ -250,7 +252,7 @@ module.exports = {
   shared = req('./templates/shared.js');
   themeMod = req('./theme.js');
   ({ ShellHUD } = req('./components/ShellHUD.js'));
-  ({ ShotRenderer } = req('./Root.js'));
+  ({ ShotRenderer, resolveCompositionMetadata } = req('./Root.js'));
   ({ TEMPLATE_REGISTRY, renderTemplate } = req('./templates/TemplateRegistry.js'));
 });
 
@@ -394,6 +396,43 @@ describe('ShellHUD component', () => {
     );
     assert.ok(!hiddenSubHtml.includes('Quick subtitle line'));
   });
+
+  it('[R-15] skips ShellHUD fallback transition when shot specifies explicit transitionIn/transitionOut', () => {
+    const chapter = makeBaseChapter();
+    // Explicit transitionIn: 'cut' under slide theme must have opacity:1 and no translateX at frame 0
+    const cutHtml = renderToStaticMarkup(
+      React.createElement(
+        ShellHUD,
+        {
+          streamContext: makeBaseStreamContext({ styleDimensions: { motion: 'snappy', hud: 'clean' } }),
+          shot: makeBaseShot({ transitionIn: 'cut' }),
+          chapter,
+          localFrame: 0,
+        },
+        React.createElement('div', null, 'CutStage'),
+      ),
+    );
+    assert.ok(!cutHtml.includes('translateX('), `Explicit cut must not get ShellHUD slide translateX: ${cutHtml}`);
+    assert.ok(!cutHtml.includes('opacity:0'), `Explicit cut must not get ShellHUD fade opacity:0 at frame 0: ${cutHtml}`);
+  });
+
+  it('[R-16] guards fps <= 0, missing segments, and missing chaptersMeta in ShellHUD', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(
+        ShellHUD,
+        {
+          streamContext: makeBaseStreamContext({ fps: 0, chaptersMeta: undefined, styleDimensions: { hud: 'full' } }),
+          shot: makeBaseShot({ segments: undefined }),
+          chapter: makeBaseChapter(),
+          localFrame: 30,
+        },
+        React.createElement('div', null, 'GuardedHUD'),
+      ),
+    );
+    assert.ok(html.includes('GuardedHUD'));
+    assert.ok(!html.includes('NaN'));
+    assert.ok(!html.includes('Infinity'));
+  });
 });
 
 describe('ShotRenderer component', () => {
@@ -443,6 +482,22 @@ describe('ShotRenderer component', () => {
       }),
     );
     assert.ok(customHtml.includes('AbsoluteFill'));
+    assert.ok(customHtml.includes('Missing Custom Shot Component'));
+    assert.ok(customHtml.includes('unregistered-custom-shot'));
+  });
+
+  it('[R-16] validates and clamps malformed metadata in resolveCompositionMetadata', () => {
+    const meta = resolveCompositionMetadata({
+      shot: makeBaseShot({ durationInFrames: 0 }),
+      chapter: makeBaseChapter(),
+      streamContext: makeBaseStreamContext({ fps: -5 }),
+      width: NaN,
+      height: 0,
+    });
+    assert.ok(meta.durationInFrames >= 1);
+    assert.ok(meta.fps > 0);
+    assert.ok(meta.width > 0);
+    assert.ok(meta.height > 0);
   });
 });
 
@@ -640,5 +695,107 @@ describe('TEMPLATE_REGISTRY all 9 templates', () => {
     for (const w of rectWidths) {
       assert.ok(Number.isFinite(w) && w >= 80, `Node <rect> width must be >= 80 (never negative), got ${w}`);
     }
+  });
+
+  it('[R-14][R-16][R-24][R-25] guards malformed formula/chart/code props and prevents bar overshoot', () => {
+    remotionMock.__setRemotionState({ frame: 45, fps: 30 });
+    const chapter = makeBaseChapter();
+
+    // R-14: null latex / symbol in formula-derivation
+    const formulaHtml = renderToStaticMarkup(
+      renderTemplate('formula-derivation', {
+        shot: makeBaseShot({
+          template: 'formula-derivation',
+          templateProps: {
+            steps: [{ latex: undefined, label: 'Empty' }],
+            variables: [{ symbol: null, meaning: 'Null symbol' }],
+          },
+        }),
+        chapter,
+        theme: 'dark-tech',
+      }),
+    );
+    assert.ok(formulaHtml.includes('<math'));
+    assert.ok(!formulaHtml.includes('NaN'));
+
+    // R-16 & R-25: missing s.values / ann.text and series longer than categories in data-chart
+    const chartHtml = renderToStaticMarkup(
+      renderTemplate('data-chart', {
+        shot: makeBaseShot({
+          template: 'data-chart',
+          templateProps: {
+            chartType: 'bar',
+            categories: ['A'],
+            series: [
+              { name: 'Broken', values: undefined },
+              { name: 'Long', values: [10, 20, 30] },
+            ],
+            annotations: [{ index: 0, seriesIndex: 1, text: undefined }],
+          },
+        }),
+        chapter,
+        theme: 'dark-tech',
+      }),
+    );
+    assert.ok(chartHtml.includes('<svg'));
+    assert.ok(!chartHtml.includes('NaN'));
+
+    // R-25: verify bar height and y-position clamp to settled value when spring() overshoots (> 1)
+    const barProps = {
+      chartType: 'bar',
+      categories: ['A'],
+      series: [{ name: 'Metric', values: [10] }],
+    };
+    const extractBarRect = (html) => {
+      // Skip the first <rect> inside <clipPath> and grab the rendered bar <rect> (which has rx and fill)
+      const m = html.match(/<rect[^>]*\sy="([^"]+)"[^>]*\sheight="([^"]+)"[^>]*\srx=/);
+      assert.ok(m, `Expected rendered bar <rect> in SVG: ${html}`);
+      return { y: Number(m[1]), height: Number(m[2]) };
+    };
+    try {
+      remotionMock.__setRemotionState({ frame: 45, fps: 30, springOverride: () => 1.0 });
+      const settledHtml = renderToStaticMarkup(
+        renderTemplate('data-chart', {
+          shot: makeBaseShot({ template: 'data-chart', templateProps: barProps }),
+          chapter,
+          theme: 'dark-tech',
+        }),
+      );
+      const settled = extractBarRect(settledHtml);
+
+      remotionMock.__setRemotionState({ frame: 45, fps: 30, springOverride: () => 1.25 });
+      const overshootHtml = renderToStaticMarkup(
+        renderTemplate('data-chart', {
+          shot: makeBaseShot({ template: 'data-chart', templateProps: barProps }),
+          chapter,
+          theme: 'dark-tech',
+        }),
+      );
+      const overshoot = extractBarRect(overshootHtml);
+
+      assert.ok(settled.height > 0 && Number.isFinite(settled.height));
+      assert.equal(overshoot.height, settled.height, `Bar height overshot: ${overshoot.height} > ${settled.height}`);
+      assert.equal(overshoot.y, settled.y, `Bar y-coordinate overshot: ${overshoot.y} !== ${settled.y}`);
+      assert.ok(overshoot.y >= 44, `Bar top y=${overshoot.y} exceeded plot top padding (44)`);
+    } finally {
+      remotionMock.__setRemotionState({ springOverride: undefined });
+    }
+
+    // R-24: NaN highlightRanges in code-walkthrough
+    const codeHtml = renderToStaticMarkup(
+      renderTemplate('code-walkthrough', {
+        shot: makeBaseShot({
+          template: 'code-walkthrough',
+          templateProps: {
+            codeLines: Array.from({ length: 20 }, (_, i) => `const x${i} = ${i};`),
+            highlightRanges: [[NaN, Infinity]],
+          },
+        }),
+        chapter,
+        theme: 'dark-tech',
+      }),
+    );
+    assert.ok(codeHtml.includes('const'));
+    assert.ok(!codeHtml.includes('NaN'));
   });
 });

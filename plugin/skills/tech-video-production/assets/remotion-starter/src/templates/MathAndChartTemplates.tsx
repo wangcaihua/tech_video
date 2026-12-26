@@ -2,12 +2,17 @@ import React, {useMemo} from 'react';
 import {interpolate, spring, useCurrentFrame, useVideoConfig} from 'remotion';
 import {FONTS} from '../theme';
 import {computeChartScale} from '../utils/chartScale';
+import {snapUnitProgress} from '../utils/continuity';
 import {getActiveBeatIndex} from '../utils/geometry';
 import {latexToMathML} from '../utils/latexMathML';
 import {matchesFocus, resolveItemSyncState} from '../utils/sync';
 import {beatReveal, buildSmoothSvgPath, stableTranslate, stageStyleFor, TemplateComponentProps, useResolvedPalette} from './shared';
 
 export {computeChartScale} from '../utils/chartScale';
+
+function clampedSpring(frame: number, fps: number, config: {damping?: number; stiffness?: number; mass?: number}): number {
+  return Math.max(0, Math.min(1, snapUnitProgress(spring({frame: Math.max(0, frame), fps, config}), 0.004)));
+}
 
 // 8. formula-derivation (native Chromium MathML step-by-step derivation + variable legend)
 export const FormulaDerivationTemplate: React.FC<TemplateComponentProps> = ({shot, chapter, theme, style, styleDimensions}) => {
@@ -24,8 +29,8 @@ export const FormulaDerivationTemplate: React.FC<TemplateComponentProps> = ({sho
   const steps = useMemo(() => p.steps ?? [], [p.steps]);
   const variables = useMemo(() => p.variables ?? [], [p.variables]);
   const hasVars = variables.length > 0;
-  const stepHtmlList = useMemo(() => steps.map((st) => latexToMathML(st.latex, 'block')), [steps]);
-  const varHtmlList = useMemo(() => variables.map((v) => latexToMathML(v.symbol, 'inline')), [variables]);
+  const stepHtmlList = useMemo(() => steps.map((st) => latexToMathML(st?.latex ?? '', 'block')), [steps]);
+  const varHtmlList = useMemo(() => variables.map((v) => latexToMathML(v?.symbol ?? '', 'inline')), [variables]);
 
   return (
     <div style={stageStyleFor(palette)}>
@@ -187,69 +192,45 @@ export const DataChartTemplate: React.FC<TemplateComponentProps> = ({shot, chapt
   const refLine = p.referenceLine;
   const annotations = useMemo(() => p.annotations ?? [], [p.annotations]);
 
-  const svgW = 1776;
-  const svgH = 660;
-  const padL = 110;
-  const padR = 88;
-  const padT = 44;
-  const padB = 78;
+  const svgW = 1776, svgH = 660, padL = 110, padR = 88, padT = 44, padB = 78;
   const plotW = svgW - padL - padR;
   const plotH = svgH - padT - padB;
-  const catCount = Math.max(1, categories.length);
+  const catCount = Math.max(1, categories.length, ...series.map((s) => (Array.isArray(s?.values) ? s.values.length : 0)));
   const chartVisual = palette.style.chartStyle;
   const seriesColors = palette.seriesColors;
 
   const {yMin, yMax, yTicks, zeroY, xCenters, seriesPaths} = useMemo(() => {
-    const allVals = [
-      ...series.flatMap((s) => s.values),
-      ...(refLine ? [refLine.value] : []),
-    ];
+    const allVals = [...series.flatMap((s) => (Array.isArray(s?.values) ? s.values : [])), ...(refLine ? [refLine.value] : [])];
     const scale = computeChartScale(allVals);
     const span = Math.max(1e-9, scale.yMax - scale.yMin);
     const mapY = (val: number) => padT + plotH - ((val - scale.yMin) / span) * plotH;
-    const baseVal = Math.max(scale.yMin, Math.min(scale.yMax, 0));
-    const baseZeroY = mapY(baseVal);
+    const baseZeroY = mapY(Math.max(scale.yMin, Math.min(scale.yMax, 0)));
 
     const centers = Array.from({length: catCount}, (_, idx) =>
       chartType === 'bar'
         ? padL + ((idx + 0.5) / catCount) * plotW
-        : catCount === 1
-          ? padL + plotW / 2
-          : padL + (idx / (catCount - 1)) * plotW,
+        : catCount === 1 ? padL + plotW / 2 : padL + (idx / (catCount - 1)) * plotW,
     );
 
     const paths = series.map((s) => {
-      const pts = s.values.map((v, ci) => {
+      const vals = Array.isArray(s?.values) ? s.values : [];
+      const pts = vals.map((v, ci) => {
         const safeV = Number.isFinite(v) ? v : 0;
-        const x = centers[ci] ?? padL;
-        return {x, y: mapY(safeV), v: safeV};
+        return {x: centers[ci] ?? padL, y: mapY(safeV), v: safeV};
       });
       if (pts.length === 0) return {pts, lineD: '', areaD: ''};
-      const lineD =
-        chartVisual === 'curved'
-          ? buildSmoothSvgPath(pts)
-          : pts.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ');
+      const lineD = chartVisual === 'curved' ? buildSmoothSvgPath(pts) : pts.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ');
       const areaD = `${lineD} L ${pts[pts.length - 1].x} ${baseZeroY} L ${pts[0].x} ${baseZeroY} Z`;
       return {pts, lineD, areaD};
     });
 
-    return {
-      yMin: scale.yMin,
-      yMax: scale.yMax,
-      yTicks: scale.ticks,
-      zeroY: baseZeroY,
-      xCenters: centers,
-      seriesPaths: paths,
-    };
+    return {yMin: scale.yMin, yMax: scale.yMax, yTicks: scale.ticks, zeroY: baseZeroY, xCenters: centers, seriesPaths: paths};
   }, [series, refLine, catCount, chartType, chartVisual, plotW, plotH]);
 
-  const yToPx = (val: number) => {
-    const safeV = Number.isFinite(val) ? val : 0;
-    return padT + plotH - ((safeV - yMin) / Math.max(1e-9, yMax - yMin)) * plotH;
-  };
+  const yToPx = (val: number) => padT + plotH - (((Number.isFinite(val) ? val : 0) - yMin) / Math.max(1e-9, yMax - yMin)) * plotH;
   const xCenter = (idx: number) => xCenters[idx] ?? padL;
 
-  const drawProg = spring({frame: Math.max(0, frame - 4), fps, config: palette.springConfig});
+  const drawProg = clampedSpring(frame - 4, fps, palette.springConfig);
   const clipId = `chart-clip-${shot.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const curChartFocus = shot.segments?.[beat]?.focus;
   const hasSelectiveChartFocus =
@@ -394,14 +375,11 @@ export const DataChartTemplate: React.FC<TemplateComponentProps> = ({shot, chapt
                 return (
                   <g key={ci} opacity={isBarFocused ? 1 : 0.45}>
                     {series.map((s, si) => {
-                      const rawVal = s.values[ci] ?? 0;
+                      const vals = Array.isArray(s?.values) ? s.values : [];
+                      const rawVal = vals[ci] ?? 0;
                       const val = Number.isFinite(rawVal) ? rawVal : 0;
                       const c = s.color ?? seriesColors[si % seriesColors.length];
-                      const barProg = spring({
-                        frame: Math.max(0, frame - 4 - ci * 4 - si * 2),
-                        fps,
-                        config: palette.springConfig,
-                      });
+                      const barProg = clampedSpring(frame - 4 - ci * 4 - si * 2, fps, palette.springConfig);
                       const valY = yToPx(val);
                       const fullH = Math.abs(zeroY - valY);
                       const curH = Math.max(0, fullH * barProg);
@@ -467,12 +445,14 @@ export const DataChartTemplate: React.FC<TemplateComponentProps> = ({shot, chapt
           ) : null}
 
           {annotations.map((ann, ai) => {
-            const s = series[ann.seriesIndex ?? 0];
-            if (!s || ann.index < 0 || ann.index >= s.values.length) return null;
+            const s = series[ann?.seriesIndex ?? 0];
+            const vals = Array.isArray(s?.values) ? s.values : [];
+            const annText = typeof ann?.text === 'string' ? ann.text : '';
+            if (!s || !annText || typeof ann.index !== 'number' || ann.index < 0 || ann.index >= vals.length) return null;
             const ax = xCenter(ann.index);
-            const ay = yToPx(s.values[ann.index]);
-            const pop = spring({frame: Math.max(0, frame - 14 - ai * 6), fps, config: palette.springConfig});
-            const boxW = Math.max(150, Math.min(340, ann.text.length * 14 + 34));
+            const ay = yToPx(vals[ann.index]);
+            const pop = clampedSpring(frame - 14 - ai * 6, fps, palette.springConfig);
+            const boxW = Math.max(150, Math.min(340, annText.length * 14 + 34));
             const bx = Math.max(padL + 8, Math.min(padL + plotW - boxW - 8, ax - boxW / 2));
             const by = Math.max(12, ay - 66);
             return (
@@ -480,7 +460,7 @@ export const DataChartTemplate: React.FC<TemplateComponentProps> = ({shot, chapt
                 <line x1={ax} y1={by + 30} x2={ax} y2={ay - 10} stroke={accent} strokeWidth={1.8} strokeDasharray="4 4" />
                 <rect x={bx} y={by} width={boxW} height={30} rx={palette.decarded ? 0 : Math.min(8, palette.cardRadius)} fill={palette.bgSubtitle} stroke={accent} strokeWidth={palette.cardBorderWidth} />
                 <text x={bx + boxW / 2} y={by + 20} textAnchor="middle" fill={palette.textSubtitle} fontSize={14} fontWeight={700} fontFamily={FONTS.sans}>
-                  {ann.text}
+                  {annText}
                 </text>
               </g>
             );

@@ -219,6 +219,32 @@ def _check_path_within_project(target: Path, proj: Path) -> str | None:
     return None
 
 
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Atomically write raw bytes to disk using NamedTemporaryFile + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
     """Atomically write JSON to disk using NamedTemporaryFile + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -269,15 +295,36 @@ def _file_lock(lock_path: Path, timeout_sec: float = 30.0) -> Iterator[None]:
                         ) from exc
                     time.sleep(min(delay, remaining))
                     delay = min(delay * 1.5, 0.05)
-        elif msvcrt is not None:  # pragma: no cover
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+        elif msvcrt is not None:
+            retry_errnos = {
+                errno.EACCES,
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+                getattr(errno, "EDEADLK", errno.EACCES),
+            }
+            deadline = time.monotonic() + max(0.0, timeout_sec)
+            delay = 0.005
+            while True:
+                lock_file.seek(0)
+                try:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in retry_errnos:
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out after {timeout_sec:.2f}s waiting for file lock: {lock_path}"
+                        ) from exc
+                    time.sleep(min(delay, remaining))
+                    delay = min(delay * 1.5, 0.05)
         try:
             yield
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            elif msvcrt is not None:  # pragma: no cover
+            elif msvcrt is not None:
                 lock_file.seek(0)
                 msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
@@ -434,26 +481,37 @@ class StyleStore:
 
     def read_active_style(self, project_dir: str = "") -> dict[str, Any] | None:
         """Read active 13-dimension style from project storyboard.json or global active_style.json."""
-        if project_dir:
-            sb = Path(project_dir).expanduser() / "src" / "data" / "storyboard.json"
-            if sb.is_symlink():
-                logger.warning("Refusing to read symlinked project storyboard: %s", sb)
-            elif sb.is_file():
-                data = self._read_cached_json_file(
-                    sb, "project storyboard", project_storyboard=True
+        if project_dir.strip():
+            proj, proj_err = validate_project_dir(project_dir)
+            if proj_err is not None or proj is None:
+                logger.warning(
+                    "Ignoring invalid project_dir '%s' while reading active style: %s",
+                    project_dir,
+                    proj_err,
                 )
-                if (
-                    isinstance(data, dict)
-                    and isinstance(data.get("styleProfile"), str)
-                    and data["styleProfile"].strip()
-                    and isinstance(data.get("styleDimensions"), dict)
-                ):
-                    return {
-                        "schemaVersion": "2.0",
-                        "name": data["styleProfile"],
-                        "dimensions": dict(data["styleDimensions"]),
-                        "source": str(sb),
-                    }
+            else:
+                sb = proj / "src" / "data" / "storyboard.json"
+                sym_err = _check_path_within_project(sb, proj)
+                if sym_err is not None:
+                    logger.warning(
+                        "Refusing to read project storyboard (symlink guard): %s", sym_err
+                    )
+                elif sb.is_file():
+                    data = self._read_cached_json_file(
+                        sb, "project storyboard", project_storyboard=True
+                    )
+                    if (
+                        isinstance(data, dict)
+                        and isinstance(data.get("styleProfile"), str)
+                        and data["styleProfile"].strip()
+                        and isinstance(data.get("styleDimensions"), dict)
+                    ):
+                        return {
+                            "schemaVersion": "2.0",
+                            "name": data["styleProfile"],
+                            "dimensions": dict(data["styleDimensions"]),
+                            "source": str(sb),
+                        }
 
         active_p = self.styles_dir / "active_style.json"
         if active_p.is_file():
@@ -503,42 +561,6 @@ class StyleStore:
             self._style_cache.pop(dst, None)
         logger.info("Deleted style '%s' (%s)", safe_name, dst)
 
-    def _rollback_active_style(
-        self, active_p: Path, active_lock: Path, prev_active_bytes: bytes | None
-    ) -> None:
-        """Best-effort rollback of active_style.json when a subsequent project write fails."""
-        try:
-            with _file_lock(active_lock):
-                if prev_active_bytes is None:
-                    active_p.unlink(missing_ok=True)
-                else:
-                    tmp_path: str | None = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=active_p.parent,
-                            prefix=f".{active_p.name}.",
-                            suffix=".tmp",
-                            delete=False,
-                        ) as tmp:
-                            tmp_path = tmp.name
-                            tmp.write(prev_active_bytes)
-                            tmp.flush()
-                            os.fsync(tmp.fileno())
-                        os.replace(tmp_path, active_p)
-                    except BaseException:  # pragma: no cover
-                        if tmp_path:
-                            try:
-                                os.unlink(tmp_path)
-                            except OSError:
-                                pass
-                        raise
-            with self._lock:
-                self._cache_epoch += 1
-                self._active_cache.pop(active_p, None)
-        except OSError as exc:  # pragma: no cover
-            logger.warning("Failed to roll back active style %s: %s", active_p, exc)
-
     def apply_style(
         self, safe_name: str, dimensions: dict[str, str], project_dir: str = ""
     ) -> tuple[dict[str, Any] | None, str | None]:
@@ -574,44 +596,65 @@ class StyleStore:
 
         active_p = self.styles_dir / "active_style.json"
         active_lock = self.styles_dir / ".locks" / "active_style.lock"
-        prev_active_bytes: bytes | None = None
         try:
             self.styles_dir.mkdir(parents=True, exist_ok=True)
-            with _file_lock(active_lock):
-                if active_p.is_file():
-                    prev_active_bytes = active_p.read_bytes()
-                _atomic_write_json(active_p, profile)
-        except OSError as exc:
-            logger.warning("Failed to write active style %s: %s", active_p, exc)
+        except OSError as exc:  # pragma: no cover
+            logger.warning("Failed to prepare styles dir %s: %s", self.styles_dir, exc)
             return None, f"Failed to write active_style.json ({active_p}): {exc}"
 
         patched_storyboard: str | None = None
         if proj is not None and sb is not None:
-            if sb.is_file():
-                lock_hash = hashlib.sha256(str(sb).encode("utf-8")).hexdigest()[:16]
-                lock_path = self.styles_dir / ".locks" / f"{lock_hash}.lock"
-                try:
-                    with _file_lock(lock_path):
-                        board = json.loads(sb.read_text("utf-8"))
+            target = sb if sb.is_file() else out_profile
+            assert target is not None
+            is_storyboard = target == sb
+            lock_hash = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:16]
+            project_lock = self.styles_dir / ".locks" / f"{lock_hash}.lock"
+            prev_target_bytes: bytes | None = None
+            try:
+                with _file_lock(project_lock):
+                    if is_storyboard:
+                        prev_target_bytes = sb.read_bytes()
+                        board = json.loads(prev_target_bytes.decode("utf-8"))
                         if not isinstance(board, dict):
-                            self._rollback_active_style(active_p, active_lock, prev_active_bytes)
                             return None, f"Invalid storyboard.json: expected JSON object in {sb}"
                         board["styleProfile"] = safe_name
                         board["styleDimensions"] = dict(dimensions)
                         _atomic_write_json(sb, board)
-                except (OSError, json.JSONDecodeError) as exc:
+                    else:
+                        if target.is_file():
+                            prev_target_bytes = target.read_bytes()
+                        _atomic_write_json(target, profile)
+
+                    # Write active_style.json AFTER project validation/write succeeds.
+                    # Lock order is always project_lock -> active_lock (no deadlock, no lost-update rollback).
+                    try:
+                        with _file_lock(active_lock):
+                            _atomic_write_json(active_p, profile)
+                    except OSError as exc:
+                        logger.warning("Failed to write active style %s: %s", active_p, exc)
+                        # Restore project target while still holding project_lock.
+                        try:
+                            if prev_target_bytes is None:
+                                target.unlink(missing_ok=True)
+                            else:
+                                _atomic_write_bytes(target, prev_target_bytes)
+                        except OSError as restore_exc:  # pragma: no cover
+                            logger.warning("Failed to restore %s: %s", target, restore_exc)
+                        return None, f"Failed to write active_style.json ({active_p}): {exc}"
+            except (OSError, json.JSONDecodeError) as exc:
+                if is_storyboard:
                     logger.warning("Failed to patch storyboard %s: %s", sb, exc)
-                    self._rollback_active_style(active_p, active_lock, prev_active_bytes)
                     return None, f"Failed to patch storyboard.json ({sb}): {exc}"
-                patched_storyboard = str(sb)
-            elif out_profile is not None:
-                try:
-                    _atomic_write_json(out_profile, profile)
-                except OSError as exc:  # pragma: no cover
-                    logger.warning("Failed to write %s: %s", out_profile, exc)
-                    self._rollback_active_style(active_p, active_lock, prev_active_bytes)
-                    return None, f"Failed to write {out_profile}: {exc}"
-                patched_storyboard = str(out_profile)
+                logger.warning("Failed to write %s: %s", target, exc)
+                return None, f"Failed to write {target}: {exc}"
+            patched_storyboard = str(target)
+        else:
+            try:
+                with _file_lock(active_lock):
+                    _atomic_write_json(active_p, profile)
+            except OSError as exc:
+                logger.warning("Failed to write active style %s: %s", active_p, exc)
+                return None, f"Failed to write active_style.json ({active_p}): {exc}"
 
         with self._lock:
             self._cache_epoch += 1

@@ -4,7 +4,9 @@ import {FONTS, getTheme} from '../theme';
 import {ChapterMeta, HudMode, ShotStreamContext, ShotTimeline} from '../types';
 
 function formatClock(frames: number, fps: number): string {
-  const totalSec = Math.floor(frames / fps);
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const safeFrames = Number.isFinite(frames) && frames > 0 ? frames : 0;
+  const totalSec = Math.floor(safeFrames / safeFps);
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
@@ -34,8 +36,11 @@ export const ShellHUD: React.FC<{
   const accentColor = palette.accentPrimaryOverride ?? chapter.color;
   const transStyle = palette.style.transition;
 
-  let activeSeg = shot.segments[0];
-  for (const seg of shot.segments) {
+  const segments = Array.isArray(shot.segments) ? shot.segments : [];
+  const safeChaptersMeta = Array.isArray(chaptersMeta) ? chaptersMeta : [];
+
+  let activeSeg = segments[0];
+  for (const seg of segments) {
     if (localFrame >= seg.startFrame - 2) {
       activeSeg = seg;
     }
@@ -54,8 +59,10 @@ export const ShellHUD: React.FC<{
   const subTransform = subY !== 0 ? `translateY(${subY}px)` : undefined;
 
   // Transition style: 'cut' (instant), 'fade' (4f dissolve), 'slide' (6f horizontal micro-slide + fade)
+  // When the shot explicitly specifies transitionIn/transitionOut, Root.tsx handles transitions directly so we skip fallback stacking.
+  const hasExplicitShotTransition = shot.transitionIn !== undefined || shot.transitionOut !== undefined;
   const shotOpacity =
-    transStyle === 'cut'
+    hasExplicitShotTransition || transStyle === 'cut'
       ? 1
       : interpolate(
           localFrame,
@@ -64,7 +71,7 @@ export const ShellHUD: React.FC<{
           {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'}
         );
   const rawShotTx =
-    transStyle === 'slide'
+    !hasExplicitShotTransition && transStyle === 'slide'
       ? interpolate(localFrame, [0, 7], [16, 0], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'})
       : 0;
   const shotTx = Math.abs(rawShotTx) < 0.25 ? 0 : Math.round(rawShotTx);
@@ -74,12 +81,12 @@ export const ShellHUD: React.FC<{
 
   // Overall video progress fraction for ultra-clean hairline bar
   const {totalMetaShots, priorShots} = useMemo(() => {
-    const total = Math.max(1, chaptersMeta.reduce((acc, c) => acc + Math.max(1, c.shotCount), 0));
-    const prior = chaptersMeta
+    const total = Math.max(1, safeChaptersMeta.reduce((acc, c) => acc + Math.max(1, c.shotCount), 0));
+    const prior = safeChaptersMeta
       .filter((c) => c.index < chapter.index)
       .reduce((acc, c) => acc + Math.max(1, c.shotCount), 0);
     return {totalMetaShots: total, priorShots: prior};
-  }, [chaptersMeta, chapter.index]);
+  }, [safeChaptersMeta, chapter.index]);
   const shotFrac = Math.min(1, Math.max(0, localFrame / Math.max(1, shot.durationInFrames)));
   const overallProgressPct = Math.min(100, ((priorShots + shotPosInChapter + shotFrac) / totalMetaShots) * 100);
 
@@ -405,7 +412,7 @@ export const ShellHUD: React.FC<{
             zIndex: 26,
           }}
         >
-          {chaptersMeta.map((ch) => {
+          {safeChaptersMeta.map((ch) => {
             let fill = 0;
             if (ch.index < chapter.index) fill = 100;
             else if (ch.index === chapter.index) {

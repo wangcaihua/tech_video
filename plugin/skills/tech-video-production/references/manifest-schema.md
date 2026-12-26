@@ -52,7 +52,7 @@
       "segments": [
         "第一句屏幕字幕原文（同时作为 TTS 输入，自动套用发音词典）。",
         {
-          "text": "第二句屏幕显示原文：hibot-engine 调用链",
+          "text": "第二句屏幕显示原文：acme-router 调用链",
           "ttsText": "第二句可选显式覆盖给 TTS 朗读的文本",
           "visualBeat": "Beat 1: optional animation note",
           "focus": ["gateway", "worker"],

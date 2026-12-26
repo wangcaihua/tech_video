@@ -95,17 +95,41 @@ def cmd_knowledge(args: argparse.Namespace) -> None:
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
 
-    for req in ("schemaVersion", "topic", "modules"):
-        if req not in data or not data[req]:
-            errors.append({"scope": "root", "issue": "missing_required_field", "detail": f"Missing or empty '{req}'"})
+    if not isinstance(data, dict):
+        errors.append({
+            "scope": "root",
+            "issue": "invalid_root_type",
+            "detail": f"Expected JSON object at root, got {type(data).__name__}",
+        })
+        modules: list[Any] = []
+    else:
+        for req in ("schemaVersion", "topic", "modules"):
+            if req not in data or not data[req]:
+                errors.append({"scope": "root", "issue": "missing_required_field", "detail": f"Missing or empty '{req}'"})
+        raw_modules = data.get("modules")
+        if raw_modules is not None and not isinstance(raw_modules, list):
+            errors.append({
+                "scope": "root",
+                "issue": "invalid_modules_type",
+                "detail": f"Expected 'modules' to be a list, got {type(raw_modules).__name__}",
+            })
+            modules = []
+        else:
+            modules = raw_modules or []
 
-    modules = data.get("modules") if isinstance(data.get("modules"), list) else []
     repo_root = Path(args.repo_root).resolve() if args.repo_root else None
     seen_ids: set[str] = set()
     total_claims = 0
     verified_claims = 0
 
     for idx, mod in enumerate(modules):
+        if not isinstance(mod, dict):
+            errors.append({
+                "scope": f"module[{idx}]",
+                "issue": "invalid_module_type",
+                "detail": f"Expected module object, got {type(mod).__name__}",
+            })
+            continue
         mid = str(mod.get("id") or f"module[{idx}]")
         if mid in seen_ids:
             errors.append({"scope": mid, "issue": "duplicate_module_id", "detail": f"Duplicate module id '{mid}'"})
@@ -118,10 +142,26 @@ def cmd_knowledge(args: argparse.Namespace) -> None:
         if not mod.get("verifiedBy"):
             warnings.append({"scope": mid, "issue": "missing_verifier_tag", "detail": f"Module '{mid}' has no 'verifiedBy' reviewer attribution"})
 
-        ev_list = mod.get("evidence") if isinstance(mod.get("evidence"), list) else []
+        raw_ev = mod.get("evidence")
+        if raw_ev is not None and not isinstance(raw_ev, list):
+            errors.append({
+                "scope": mid,
+                "issue": "invalid_evidence_type",
+                "detail": f"Expected 'evidence' to be a list, got {type(raw_ev).__name__}",
+            })
+            ev_list: list[Any] = []
+        else:
+            ev_list = raw_ev or []
         for e_idx, ev in enumerate(ev_list):
             total_claims += 1
             escope = f"{mid}.evidence[{e_idx}]"
+            if not isinstance(ev, dict):
+                errors.append({
+                    "scope": escope,
+                    "issue": "invalid_evidence_item_type",
+                    "detail": f"Expected evidence object, got {type(ev).__name__}",
+                })
+                continue
             if not ev.get("claim"):
                 errors.append({"scope": escope, "issue": "missing_claim", "detail": "Evidence entry missing 'claim'"})
             src = str(ev.get("sourcePath") or "").strip()
@@ -337,6 +377,13 @@ def _validate_segments(
     for idx, seg in enumerate(segs):
         seg_count += 1
         seg_scope = f"{sid}#seg{idx:02d}"
+        if not isinstance(seg, (str, dict)):
+            errors.append({
+                "scope": seg_scope,
+                "issue": "invalid_segment_type",
+                "detail": f"Expected segment string or object, got {type(seg).__name__}",
+            })
+            continue
         text = seg if isinstance(seg, str) else str(seg.get("text") or "")
         tts_override = None if isinstance(seg, str) else seg.get("ttsText")
         if not text.strip():
@@ -389,10 +436,12 @@ def _validate_segments(
 
         if idx > 0:
             prev_seg = segs[idx - 1]
-            prev_spoken = (
-                prev_seg if isinstance(prev_seg, str)
-                else str(prev_seg.get("ttsText") or prev_seg.get("text") or "")
-            )
+            if isinstance(prev_seg, str):
+                prev_spoken = prev_seg
+            elif isinstance(prev_seg, dict):
+                prev_spoken = str(prev_seg.get("ttsText") or prev_seg.get("text") or "")
+            else:
+                prev_spoken = ""
             cur_spoken = str(tts_override or text)
             prev_norm = re.sub(r"[\s，。、；：？！,.!?;:\-\"'（）()\[\]]+", "", prev_spoken)
             cur_norm = re.sub(r"[\s，。、；：？！,.!?;:\-\"'（）()\[\]]+", "", cur_spoken)
@@ -448,7 +497,12 @@ def _validate_av_sync(
     )
     shot_bindings: list[dict[str, Any]] = []
     for idx, seg in enumerate(segs):
-        seg_text = (seg if isinstance(seg, str) else str(seg.get("text") or "")).strip()
+        if isinstance(seg, str):
+            seg_text = seg.strip()
+        elif isinstance(seg, dict):
+            seg_text = str(seg.get("text") or "").strip()
+        else:
+            seg_text = ""
         text_preview = seg_text if len(seg_text) <= 40 else f"{seg_text[:40]}…"
         if isinstance(seg, dict) and "focus" in seg and seg["focus"] is not None:
             fval_map = seg["focus"]
@@ -587,17 +641,48 @@ def cmd_storyboard(
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
 
-    shots = board.get("shots") or board.get("sections") or []
-    chapters = board.get("chapters") or []
-    if not shots or not isinstance(shots, list):
-        errors.append({"scope": "root", "issue": "empty_shots", "detail": "Storyboard must contain a non-empty 'shots' array"})
+    if not isinstance(board, dict):
+        errors.append({
+            "scope": "root",
+            "issue": "invalid_root_type",
+            "detail": f"Expected JSON object at root, got {type(board).__name__}",
+        })
+        board_dict: dict[str, Any] = {}
+        shots: list[Any] = []
+        chapters: list[Any] = []
+    else:
+        board_dict = board
+        raw_shots = board_dict.get("shots") if "shots" in board_dict else board_dict.get("sections")
+        if raw_shots is not None and not isinstance(raw_shots, list):
+            errors.append({
+                "scope": "root",
+                "issue": "invalid_shots_type",
+                "detail": f"Expected 'shots' to be a list, got {type(raw_shots).__name__}",
+            })
+            shots = []
+        else:
+            shots = raw_shots or []
+            if not shots:
+                errors.append({"scope": "root", "issue": "empty_shots", "detail": "Storyboard must contain a non-empty 'shots' array"})
+
+        raw_chapters = board_dict.get("chapters")
+        if raw_chapters is not None and not isinstance(raw_chapters, list):
+            errors.append({
+                "scope": "root",
+                "issue": "invalid_chapters_type",
+                "detail": f"Expected 'chapters' to be a list, got {type(raw_chapters).__name__}",
+            })
+            chapters = []
+        else:
+            chapters = raw_chapters or []
 
     dims = ALLOWED_STYLE_DIMENSIONS if allowed_style_dimensions is None else allowed_style_dimensions
-    _validate_style_header(board, errors, dims)
+    if board_dict:
+        _validate_style_header(board_dict, errors, dims)
 
     chapter_ids = {str(c.get("id")) for c in chapters if isinstance(c, dict) and c.get("id")}
-    dict_keys = load_dict_keys(args.pronunciation_dict, board.get("pronunciationDict"))
-    glossary_rules = _parse_glossary_rules(board.get("glossary"))
+    dict_keys = load_dict_keys(args.pronunciation_dict, board_dict.get("pronunciationDict"))
+    glossary_rules = _parse_glossary_rules(board_dict.get("glossary"))
 
     seen_shot_ids: set[str] = set()
     seen_shot_titles: dict[str, str] = {}
@@ -619,6 +704,13 @@ def cmd_storyboard(
     pacing = _PacingTracker(warnings)
 
     for s_idx, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            errors.append({
+                "scope": f"shot[{s_idx}]",
+                "issue": "invalid_shot_type",
+                "detail": f"Expected shot object, got {type(shot).__name__}",
+            })
+            continue
         raw_sid = shot.get("id")
         try:
             sid = pc.validate_shot_id(raw_sid)
@@ -692,16 +784,16 @@ def cmd_storyboard(
 
     pacing.flush()
 
-    has_opening_hook = bool(shots and str(shots[0].get("narrativeRole") or "") == "hook")
+    has_opening_hook = bool(shots and isinstance(shots[0], dict) and str(shots[0].get("narrativeRole") or "") == "hook")
     if len(shots) >= 4 and not has_opening_hook:
-        first_sid = str(shots[0].get("id") or "shot[0]")
+        first_sid = str(shots[0].get("id") or "shot[0]") if isinstance(shots[0], dict) else "shot[0]"
         warnings.append({
             "scope": first_sid,
             "issue": "missing_opening_hook",
             "detail": "Opening shot should set narrativeRole='hook' to establish a 30s attention hook",
         })
 
-    continuity_reviewed = bool(board.get("continuityReviewed", False))
+    continuity_reviewed = bool(board_dict.get("continuityReviewed", False))
     if len(chapters) >= 2 and not continuity_reviewed:
         warnings.append({
             "scope": "global",

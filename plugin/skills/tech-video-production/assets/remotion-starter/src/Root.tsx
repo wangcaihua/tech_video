@@ -60,7 +60,40 @@ export const ShotRenderer: React.FC<SingleShotRenderProps> = ({shot, chapter, st
               styleDimensions={streamContext.styleDimensions}
             />
           </div>
-        ) : null}
+        ) : (
+          <div
+            data-missing-custom-shot={shot.id}
+            style={{
+              width: '100%',
+              height: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: 48,
+              boxSizing: 'border-box',
+            }}
+          >
+            <div
+              style={{
+                maxWidth: 960,
+                padding: '28px 36px',
+                borderRadius: 12,
+                backgroundColor: 'rgba(220, 38, 38, 0.16)',
+                border: '2px solid #EF4444',
+                color: '#FCA5A5',
+                fontFamily: 'monospace',
+                textAlign: 'center',
+              }}
+            >
+              <div style={{fontSize: 22, fontWeight: 800, marginBottom: 10, color: '#FECACA'}}>
+                Missing Custom Shot Component
+              </div>
+              <div style={{fontSize: 16, lineHeight: 1.5}}>
+                Custom shot &quot;{shot.id}&quot; is not registered in CUSTOM_SHOT_COMPONENTS.
+              </div>
+            </div>
+          </div>
+        )}
       </ShellHUD>
     </AbsoluteFill>
   );
@@ -100,6 +133,31 @@ const SAMPLE_PROPS: SingleShotRenderProps = {
   height: 1080,
 };
 
+export function resolveCompositionMetadata(props: Partial<SingleShotRenderProps> | undefined) {
+  const rawDur = props?.shot?.durationInFrames;
+  const rawFps = props?.streamContext?.fps;
+  const rawW = props?.width;
+  const rawH = props?.height;
+  return {
+    durationInFrames:
+      typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur >= 1
+        ? Math.round(rawDur)
+        : SAMPLE_PROPS.shot.durationInFrames,
+    fps:
+      typeof rawFps === 'number' && Number.isFinite(rawFps) && rawFps > 0
+        ? rawFps
+        : SAMPLE_PROPS.streamContext.fps,
+    width:
+      typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0
+        ? Math.round(rawW)
+        : SAMPLE_PROPS.width,
+    height:
+      typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0
+        ? Math.round(rawH)
+        : SAMPLE_PROPS.height,
+  };
+}
+
 export const RemotionRoot: React.FC = () => {
   return (
     <Composition
@@ -110,12 +168,7 @@ export const RemotionRoot: React.FC = () => {
       width={SAMPLE_PROPS.width}
       height={SAMPLE_PROPS.height}
       defaultProps={SAMPLE_PROPS}
-      calculateMetadata={({props}) => ({
-        durationInFrames: props.shot.durationInFrames,
-        fps: props.streamContext.fps,
-        width: props.width,
-        height: props.height,
-      })}
+      calculateMetadata={({props}) => resolveCompositionMetadata(props)}
     />
   );
 };

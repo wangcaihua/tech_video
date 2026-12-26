@@ -177,3 +177,400 @@ def test_check_only_returns_nonzero_when_missing(monkeypatch: pytest.MonkeyPatch
         },
     )
     assert mod.main(["--check-only"]) == 1
+
+
+# --- R-23: Non-interactive sudo -n on Linux ---
+
+def test_install_system_tool_linux_apt_non_tty_uses_sudo_n(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    executed: list[list[str]] = []
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(mod.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(
+        mod,
+        "find_executable",
+        lambda name, env, project_dir=None: {
+            "sudo": "/usr/bin/sudo",
+            "apt-get": "/usr/bin/apt-get",
+        }.get(name),
+    )
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
+
+    mod.install_system_tool("node", {"PATH": "/usr/bin"})
+    assert executed == [
+        ["/usr/bin/sudo", "-n", "/usr/bin/apt-get", "update"],
+        ["/usr/bin/sudo", "-n", "/usr/bin/apt-get", "install", "-y", "nodejs", "npm"],
+    ]
+
+
+def test_install_system_tool_linux_apt_tty_uses_interactive_sudo(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    executed: list[list[str]] = []
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(mod.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(
+        mod,
+        "find_executable",
+        lambda name, env, project_dir=None: {
+            "sudo": "/usr/bin/sudo",
+            "apt-get": "/usr/bin/apt-get",
+        }.get(name),
+    )
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
+
+    mod.install_system_tool("cjk_fonts", {"PATH": "/usr/bin"})
+    assert executed == [
+        ["/usr/bin/sudo", "/usr/bin/apt-get", "update"],
+        ["/usr/bin/sudo", "/usr/bin/apt-get", "install", "-y", "fonts-noto-cjk", "fontconfig"],
+    ]
+
+
+def test_install_system_tool_linux_dnf_non_tty_and_root_and_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    executed: list[list[str]] = []
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(mod.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(
+        mod,
+        "find_executable",
+        lambda name, env, project_dir=None: {
+            "sudo": "/usr/bin/sudo",
+            "dnf": "/usr/bin/dnf",
+        }.get(name),
+    )
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
+
+    mod.install_system_tool("ffmpeg", {"PATH": "/usr/bin"})
+    assert executed == [["/usr/bin/sudo", "-n", "/usr/bin/dnf", "install", "-y", "ffmpeg"]]
+
+    # Root user omits sudo
+    executed.clear()
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0, raising=False)
+    mod.install_system_tool("ffprobe", {"PATH": "/usr/bin"})
+    assert executed == [["/usr/bin/dnf", "install", "-y", "ffmpeg"]]
+
+    # Unsupported package manager raises RuntimeError
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    with pytest.raises(RuntimeError, match="Unsupported Linux package manager"):
+        mod.install_system_tool("ffmpeg", {"PATH": "/usr/bin"})
+
+
+# --- R-29: tsc --noEmit verification in check_environment ---
+
+def test_check_environment_runs_tsc_noemit_when_tsc_bin_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_setup_mod()
+    proj = tmp_path / "remotion-proj"
+    bin_dir = proj / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    (proj / "package.json").write_text("{}", encoding="utf-8")
+    remotion_name = "remotion.cmd" if sys.platform == "win32" else "remotion"
+    tsc_name = "tsc.cmd" if sys.platform == "win32" else "tsc"
+    (bin_dir / remotion_name).write_text("", encoding="utf-8")
+    (bin_dir / tsc_name).write_text("", encoding="utf-8")
+
+    probed_cmds: list[list[str]] = []
+
+    def fake_find(name: str, env: dict[str, str], project_dir: Path | None = None) -> str | None:
+        return f"/fake/bin/{name}"
+
+    def fake_probe(cmd: list[str], **kwargs: Any) -> tuple[bool, str]:
+        probed_cmds.append(cmd)
+        if cmd[0].endswith("node"):
+            return True, "v22.10.0"
+        if cmd[0].endswith("uv") and "--offline" in cmd:
+            return True, "wheels_ok"
+        if "--noEmit" in cmd:
+            return True, "ok"
+        return True, "1.0.0"
+
+    monkeypatch.setattr(mod, "find_executable", fake_find)
+    monkeypatch.setattr(mod, "probe_command", fake_probe)
+    monkeypatch.setattr(mod, "check_cjk_fonts", lambda env: {"ok": True, "detail": "ok"})
+
+    report = mod.check_environment(project_dir=proj, include_mcp=False, check_python_wheels=True)
+    assert any("--noEmit" in c for c in probed_cmds), f"Expected tsc --noEmit probe, got {probed_cmds}"
+    assert report["checks"]["remotion_project"]["tscOk"] is True
+    assert report["checks"]["remotion_project"]["ok"] is True
+    assert report["ready"] is True
+
+    # Now simulate tsc --noEmit failure
+    def fake_probe_tsc_fail(cmd: list[str], **kwargs: Any) -> tuple[bool, str]:
+        if "--noEmit" in cmd:
+            return False, "src/Root.tsx(1,1): error TS2304"
+        return fake_probe(cmd, **kwargs)
+
+    monkeypatch.setattr(mod, "probe_command", fake_probe_tsc_fail)
+    report_fail = mod.check_environment(project_dir=proj, include_mcp=False, check_python_wheels=True)
+    assert report_fail["checks"]["remotion_project"]["tscOk"] is False
+    assert report_fail["checks"]["remotion_project"]["ok"] is False
+    assert "remotion_project" in report_fail["missing"]
+
+
+# --- R-05: High UT coverage for setup_remotion_env.py + CLI E2E ---
+
+def test_discover_starter_dir_explicit_and_missing(tmp_path: Path) -> None:
+    mod = _load_setup_mod()
+    custom = tmp_path / "custom-starter"
+    custom.mkdir()
+    assert mod.discover_starter_dir(str(custom)) == custom.resolve()
+    assert mod.discover_starter_dir(str(tmp_path / "does-not-exist")) is None
+
+
+def test_build_search_env_platforms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    monkeypatch.setenv("PATH", "/existing/bin")
+
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    env_mac = mod.build_search_env(tmp_path)
+    assert "/opt/homebrew/bin" in env_mac["PATH"]
+    assert str(tmp_path / "node_modules" / ".bin") in env_mac["PATH"]
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    env_linux = mod.build_search_env()
+    assert "/usr/local/bin" in env_linux["PATH"]
+
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    env_win = mod.build_search_env()
+    assert "/opt/homebrew/bin" not in env_win["PATH"]
+
+
+def test_find_executable_compositor_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    monkeypatch.setattr(mod.shutil, "which", lambda name, path=None: None)
+
+    comp_dir = tmp_path / "node_modules" / "@remotion" / "compositor-darwin-arm64"
+    comp_dir.mkdir(parents=True)
+    ffmpeg_exe = comp_dir / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+    ffmpeg_exe.write_text("", encoding="utf-8")
+
+    found = mod.find_executable("ffmpeg", {"PATH": ""}, project_dir=tmp_path)
+    assert found == str(ffmpeg_exe)
+    assert mod.find_executable("ffprobe", {"PATH": ""}, project_dir=tmp_path) is None
+    assert mod.find_executable("node", {"PATH": ""}, project_dir=tmp_path) is None
+
+
+def test_probe_command_outcomes(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    import subprocess
+
+    ok, out = mod.probe_command([sys.executable, "-c", "print('hello-probe')"], env={})
+    assert ok is True
+    assert out == "hello-probe"
+
+    ok_empty, out_empty = mod.probe_command([sys.executable, "-c", ""], env={})
+    assert ok_empty is True
+    assert out_empty == "ok"
+
+    ok_fail, err_fail = mod.probe_command([sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(2)"], env={})
+    assert ok_fail is False
+    assert err_fail == "boom"
+
+    ok_code, err_code = mod.probe_command([sys.executable, "-c", "import sys; sys.exit(3)"], env={})
+    assert ok_code is False
+    assert err_code == "exit code 3"
+
+    def raise_timeout(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["sleep"], timeout=1)
+
+    monkeypatch.setattr(mod.subprocess, "run", raise_timeout)
+    ok_to, err_to = mod.probe_command(["sleep", "5"], env={})
+    assert ok_to is False
+    assert "TimeoutExpired" in err_to
+
+    def raise_oserr(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(mod.subprocess, "run", raise_oserr)
+    ok_os, err_os = mod.probe_command(["badbin"], env={})
+    assert ok_os is False
+    assert "OSError" in err_os
+
+
+def test_check_cjk_fonts_across_platforms(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    res_mac = mod.check_cjk_fonts({})
+    assert res_mac["ok"] is True and "PingFang" in res_mac["detail"]
+
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    res_win = mod.check_cjk_fonts({})
+    assert res_win["ok"] is True and "YaHei" in res_win["detail"]
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    res_no_fc = mod.check_cjk_fonts({})
+    assert res_no_fc["ok"] is False and "fc-list" in res_no_fc["detail"]
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "/usr/bin/fc-list")
+    monkeypatch.setattr(mod, "probe_command", lambda cmd, **kwargs: (True, "/usr/share/fonts/NotoSansCJK.ttc: Noto Sans CJK SC"))
+    res_ok = mod.check_cjk_fonts({})
+    assert res_ok["ok"] is True and "NotoSansCJK" in res_ok["detail"]
+
+    monkeypatch.setattr(mod, "probe_command", lambda cmd, **kwargs: (True, "ok"))
+    res_empty = mod.check_cjk_fonts({})
+    assert res_empty["ok"] is False and "fonts-noto-cjk" in res_empty["detail"]
+
+
+def test_install_system_tool_uv_macos_and_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    executed: list[list[str]] = []
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
+
+    # uv on macOS with brew
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "/opt/homebrew/bin/brew" if name == "brew" else None)
+    mod.install_system_tool("uv", {})
+    assert executed[-1] == ["brew", "install", "uv"]
+
+    # uv on Windows
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    mod.install_system_tool("uv", {})
+    assert executed[-1][0] == "powershell"
+
+    # uv on Linux
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    mod.install_system_tool("uv", {})
+    assert executed[-1][0] == "sh"
+
+    # macOS brew install (new) and reinstall (broken existing binary)
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "/opt/homebrew/bin/brew" if name == "brew" else None)
+    mod.install_system_tool("node", {})
+    assert executed[-1] == ["/opt/homebrew/bin/brew", "install", "node"]
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/opt/homebrew/bin/{name}")
+    mod.install_system_tool("node", {})
+    assert executed[-1] == ["/opt/homebrew/bin/brew", "reinstall", "node"]
+
+    # macOS missing brew raises RuntimeError
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    with pytest.raises(RuntimeError, match="Homebrew is required"):
+        mod.install_system_tool("ffmpeg", {})
+
+    # Windows winget install for node and ffmpeg, plus missing winget
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "C:\\winget.exe" if name == "winget" else None)
+    mod.install_system_tool("node", {})
+    assert "OpenJS.NodeJS.LTS" in executed[-1]
+    mod.install_system_tool("ffmpeg", {})
+    assert "Gyan.FFmpeg" in executed[-1]
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    with pytest.raises(RuntimeError, match="winget not found"):
+        mod.install_system_tool("node", {})
+
+
+def test_warm_python_wheels_and_run_install_cmd(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    executed: list[list[str]] = []
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    with pytest.raises(RuntimeError, match="uv must be installed"):
+        mod.warm_python_wheels({})
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "/usr/bin/uv")
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
+    mod.warm_python_wheels({}, include_mcp=True)
+    assert any("mcp" in arg for arg in executed[-1])
+
+    mod.warm_python_wheels({}, include_mcp=False)
+    assert not any("mcp" in arg for arg in executed[-1])
+
+
+def test_run_install_cmd_success_and_failure() -> None:
+    mod = _load_setup_mod()
+    mod._run_install_cmd([sys.executable, "-c", "pass"], env={}, desc="noop")
+    with pytest.raises(RuntimeError, match="exit code 7"):
+        mod._run_install_cmd([sys.executable, "-c", "import sys; sys.exit(7)"], env={}, desc="fail7")
+
+
+def test_setup_remotion_project_error_paths_and_skip_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    empty_proj = tmp_path / "no-pkg"
+    with pytest.raises(RuntimeError, match="No package.json found"):
+        mod.setup_remotion_project(empty_proj, env={}, starter_dir=None)
+
+    proj = tmp_path / "has-pkg"
+    proj.mkdir()
+    (proj / "package.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    with pytest.raises(RuntimeError, match="npm not found"):
+        mod.setup_remotion_project(proj, env={})
+
+    executed: list[list[str]] = []
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/usr/bin/{name}")
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
+    mod.setup_remotion_project(proj, env={}, skip_browser=True)
+    assert executed == [["/usr/bin/npm", "install"]]
+
+
+def test_check_environment_missing_all_and_old_node(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_setup_mod()
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    monkeypatch.setattr(mod, "check_cjk_fonts", lambda env: {"ok": False, "detail": "missing"})
+
+    report = mod.check_environment(include_mcp=True, check_python_wheels=True)
+    assert report["ready"] is False
+    assert set(["uv", "node", "npm", "ffmpeg", "ffprobe", "cjk_fonts", "python_wheels"]).issubset(set(report["missing"]))
+    assert report["checks"]["python_wheels"]["detail"] == "uv unavailable"
+
+    # Old Node < 18
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/bin/{name}" if name == "node" else None)
+    monkeypatch.setattr(mod, "probe_command", lambda cmd, **kwargs: (True, "v16.20.2"))
+    report_old = mod.check_environment(check_python_wheels=False)
+    assert report_old["checks"]["node"]["ok"] is False
+    assert "Node >= 18 required" in report_old["checks"]["node"]["version"]
+
+
+def test_format_human_report_and_main_error_path(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load_setup_mod()
+    text = mod.format_human_report(
+        {
+            "ready": False,
+            "missing": ["remotion_project"],
+            "hardware": {"platform": "linux", "arch": "x86_64", "hardwareAccelerationMode": "CPU / if-possible"},
+            "checks": {
+                "uv": {"ok": True, "version": "uv 0.5.0"},
+                "remotion_project": {"ok": False, "hasPackageJson": True, "hasRemotionBin": True, "hasTscBin": True, "tscOk": False},
+            },
+        }
+    )
+    assert "MISSING: remotion_project" in text
+    assert "[PASS] uv" in text
+    assert "[FAIL] remotion_project" in text
+
+    monkeypatch.setattr(mod, "run_setup", lambda args: (_ for _ in ()).throw(RuntimeError("simulated failure")))
+    rc = mod.main(["--check-only"])
+    assert rc == 1
+    assert "simulated failure" in capsys.readouterr().err
+
+
+def test_cli_e2e_check_only_json_and_report(tmp_path: Path) -> None:
+    import subprocess
+
+    report_path = tmp_path / "cli_report.json"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--check-only", "--skip-python-warmup", "--json", "--report", str(report_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode in (0, 1)
+    stdout_data = json.loads(proc.stdout)
+    file_data = json.loads(report_path.read_text(encoding="utf-8"))
+    assert stdout_data == file_data
+    assert isinstance(stdout_data["ready"], bool)
+    assert isinstance(stdout_data["missing"], list)
+    assert "hardware" in stdout_data and "checks" in stdout_data
+    for key in ("uv", "node", "npm", "ffmpeg", "ffprobe", "cjk_fonts"):
+        assert key in stdout_data["checks"]

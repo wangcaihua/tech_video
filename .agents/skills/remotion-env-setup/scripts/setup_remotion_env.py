@@ -218,12 +218,21 @@ def check_environment(
         pkg_json = project_dir / "package.json"
         remotion_bin = project_dir / "node_modules" / ".bin" / ("remotion.cmd" if sys.platform == "win32" else "remotion")
         tsc_bin = project_dir / "node_modules" / ".bin" / ("tsc.cmd" if sys.platform == "win32" else "tsc")
+        has_pkg = pkg_json.is_file()
+        has_remotion = remotion_bin.is_file()
+        has_tsc = tsc_bin.is_file()
+        if has_tsc:
+            tsc_ok, tsc_detail = probe_command([str(tsc_bin), "--noEmit"], env=env, cwd=project_dir)
+        else:
+            tsc_ok, tsc_detail = False, "tsc not found"
         checks["remotion_project"] = {
-            "ok": pkg_json.is_file() and remotion_bin.is_file() and tsc_bin.is_file(),
+            "ok": has_pkg and has_remotion and has_tsc and tsc_ok,
             "projectDir": str(project_dir),
-            "hasPackageJson": pkg_json.is_file(),
-            "hasRemotionBin": remotion_bin.is_file(),
-            "hasTscBin": tsc_bin.is_file(),
+            "hasPackageJson": has_pkg,
+            "hasRemotionBin": has_remotion,
+            "hasTscBin": has_tsc,
+            "tscOk": tsc_ok,
+            "tscDetail": tsc_detail,
         }
 
     # 7. GPU / hardware profile info (informational)
@@ -302,7 +311,15 @@ def install_system_tool(tool: str, env: dict[str, str]) -> None:
         return
 
     # Linux (Debian/Ubuntu apt-get or Fedora/RHEL dnf)
-    sudo = [find_executable("sudo", env)] if (os.geteuid() != 0 and find_executable("sudo", env)) else []
+    sudo_bin = find_executable("sudo", env)
+    if getattr(os, "geteuid", lambda: 1000)() != 0 and sudo_bin:
+        try:
+            is_tty = bool(sys.stdin and sys.stdin.isatty())
+        except Exception:
+            is_tty = False
+        sudo = [sudo_bin] if is_tty else [sudo_bin, "-n"]
+    else:
+        sudo = []
     apt = find_executable("apt-get", env)
     dnf = find_executable("dnf", env)
     if apt:
@@ -437,7 +454,7 @@ def format_human_report(report: dict[str, Any]) -> str:
     for name, info in report["checks"].items():
         mark = "PASS" if info.get("ok") else "FAIL"
         detail = info.get("version") or info.get("detail") or (
-            f"pkg={info.get('hasPackageJson')} remotion={info.get('hasRemotionBin')} tsc={info.get('hasTscBin')}"
+            f"pkg={info.get('hasPackageJson')} remotion={info.get('hasRemotionBin')} tsc={info.get('hasTscBin')} tscOk={info.get('tscOk')}"
             if "hasPackageJson" in info else ""
         )
         lines.append(f"  [{mark}] {name:<18} {detail}")

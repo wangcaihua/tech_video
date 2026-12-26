@@ -258,6 +258,186 @@ def test_find_bin_all_four_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         pipeline_common.find_bin("definitely_missing_bin_xyz", extra_dirs=[""], project_dir=tmp_path)
 
 
+def test_file_lock_windows_and_posix_error_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[R-21] Only lock-contention errnos are retried; other OSErrors must re-raise immediately on Windows & POSIX."""
+    import errno  # noqa: PLC0415
+    import types  # noqa: PLC0415
+    import pipeline_common  # noqa: PLC0415
+
+    lock_file = tmp_path / "win.lock"
+
+    # --- Simulate Windows (fcntl=None, msvcrt present) ---
+    monkeypatch.setattr(pipeline_common, "fcntl", None)
+
+    for fatal_errno in (errno.ENOSPC, errno.EBADF, errno.EIO):
+        calls = 0
+
+        def _fail_fatal(fd: int, mode: int, nbytes: int, _err: int = fatal_errno) -> None:
+            nonlocal calls
+            calls += 1
+            raise OSError(_err, "fatal io error")
+
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_LOCK=1, LK_UNLCK=0, locking=_fail_fatal)
+        monkeypatch.setattr(pipeline_common, "msvcrt", fake_msvcrt)
+
+        t0 = time.monotonic()
+        with pytest.raises(OSError) as exc_info:
+            with pipeline_common.file_lock(lock_file, timeout_sec=0.5):
+                pass  # pragma: no cover
+        elapsed = time.monotonic() - t0
+        assert exc_info.value.errno == fatal_errno
+        assert calls == 1, f"Fatal errno {fatal_errno} must not be retried, got {calls} calls"
+        assert elapsed < 0.25, f"Fatal errno {fatal_errno} must fail immediately, took {elapsed:.2f}s"
+
+    # Contention errnos on Windows MUST be retried and succeed once released
+    for contention_errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK):
+        attempts = 0
+
+        def _contention_then_ok(fd: int, mode: int, nbytes: int, _err: int = contention_errno) -> None:
+            nonlocal attempts
+            if mode == 0:  # LK_UNLCK
+                return
+            attempts += 1
+            if attempts < 3:
+                raise OSError(_err, "lock contention")
+
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_LOCK=1, LK_UNLCK=0, locking=_contention_then_ok)
+        monkeypatch.setattr(pipeline_common, "msvcrt", fake_msvcrt)
+
+        with pipeline_common.file_lock(lock_file, timeout_sec=1.0) as fh:
+            assert fh is not None
+        assert attempts == 3
+
+    # Contention on Windows exceeding timeout_sec raises TimeoutError
+    def _always_busy(fd: int, mode: int, nbytes: int) -> None:
+        if mode != 0:
+            raise OSError(errno.EACCES, "busy")
+
+    monkeypatch.setattr(
+        pipeline_common,
+        "msvcrt",
+        types.SimpleNamespace(LK_NBLCK=2, LK_LOCK=1, LK_UNLCK=0, locking=_always_busy),
+    )
+    with pytest.raises(TimeoutError):
+        with pipeline_common.file_lock(lock_file, timeout_sec=0.05):
+            pass  # pragma: no cover
+
+    # --- Simulate POSIX (fcntl present) ---
+    posix_calls = 0
+
+    def _posix_enospc(fd: int, op: int) -> None:
+        nonlocal posix_calls
+        posix_calls += 1
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(
+        pipeline_common,
+        "fcntl",
+        types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=_posix_enospc),
+    )
+    with pytest.raises(OSError) as exc_info:
+        with pipeline_common.file_lock(lock_file, timeout_sec=0.5):
+            pass  # pragma: no cover
+    assert exc_info.value.errno == errno.ENOSPC
+    assert posix_calls == 1
+
+    deadlk_attempts = 0
+
+    def _posix_deadlk_then_ok(fd: int, op: int) -> None:
+        nonlocal deadlk_attempts
+        if op == 8:  # LOCK_UN
+            return
+        deadlk_attempts += 1
+        if deadlk_attempts < 2:
+            raise OSError(errno.EDEADLK, "deadlock")
+
+    monkeypatch.setattr(
+        pipeline_common,
+        "fcntl",
+        types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=_posix_deadlk_then_ok),
+    )
+    with pipeline_common.file_lock(lock_file, timeout_sec=0.5) as fh:
+        assert fh is not None
+    assert deadlk_attempts == 2
+
+
+def test_build_tool_env_cross_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[R-11] build_tool_env uses os.pathsep, includes project bin dirs, and scopes platform dirs."""
+    import os  # noqa: PLC0415
+    import pipeline_common  # noqa: PLC0415
+
+    proj = tmp_path / "myproj"
+    base = {"PATH": "/custom/bin", "KEEP_ME": "1"}
+
+    # 1. macOS (darwin): adds /opt/homebrew/bin and /usr/local/bin
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "pathsep", ":")
+    env_mac = pipeline_common.build_tool_env(project_dir=proj, base_env=base)
+    assert env_mac["KEEP_ME"] == "1"
+    assert base["PATH"] == "/custom/bin"  # must not mutate caller dict
+    parts_mac = env_mac["PATH"].split(":")
+    assert str(proj / "node_modules" / ".bin") in parts_mac
+    assert str(proj / "bin") in parts_mac
+    assert "/custom/bin" in parts_mac
+    assert "/opt/homebrew/bin" in parts_mac
+    assert "/usr/local/bin" in parts_mac
+
+    # 2. Linux: adds /usr/local/bin, does NOT add /opt/homebrew/bin
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "pathsep", ":")
+    env_linux = pipeline_common.build_tool_env(project_dir=None, base_env={"PATH": "/usr/bin"})
+    parts_linux = env_linux["PATH"].split(":")
+    assert "/usr/bin" in parts_linux
+    assert "/usr/local/bin" in parts_linux
+    assert "/opt/homebrew/bin" not in parts_linux
+
+    # 3. Windows (win32): joins with ';', no /opt/homebrew/bin or /usr/local/bin
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "pathsep", ";")
+    env_win = pipeline_common.build_tool_env(project_dir=proj, base_env={"PATH": r"C:\Windows\System32"})
+    assert ";" in env_win["PATH"]
+    parts_win = env_win["PATH"].split(";")
+    assert str(proj / "node_modules" / ".bin") in parts_win
+    assert str(proj / "bin") in parts_win
+    assert r"C:\Windows\System32" in parts_win
+    assert "/opt/homebrew/bin" not in parts_win
+    assert "/usr/local/bin" not in parts_win
+
+
+def test_find_bin_windows_exe_and_cmd_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """[R-11] On win32, find_bin resolves compositor ffmpeg.exe/ffprobe.exe and node_modules/.bin/*.cmd|.exe."""
+    import pipeline_common  # noqa: PLC0415
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(pipeline_common, "DEFAULT_COMMON_BIN_DIRS", [])
+
+    proj = tmp_path / "win_proj"
+
+    # 1. Compositor ffmpeg.exe & ffprobe.exe
+    comp_dir = proj / "node_modules" / "@remotion" / "compositor-win32-x64-msvc"
+    comp_dir.mkdir(parents=True)
+    ffmpeg_exe = comp_dir / "ffmpeg.exe"
+    ffprobe_exe = comp_dir / "ffprobe.exe"
+    ffmpeg_exe.write_bytes(b"MZ")
+    ffprobe_exe.write_bytes(b"MZ")
+
+    assert pipeline_common.find_bin("ffmpeg", project_dir=proj) == str(ffmpeg_exe)
+    assert pipeline_common.find_bin("ffprobe", project_dir=proj) == str(ffprobe_exe)
+
+    # 2. node_modules/.bin/<name>.cmd and .exe (even when bare POSIX shim also exists)
+    nm_bin = proj / "node_modules" / ".bin"
+    nm_bin.mkdir(parents=True)
+    (nm_bin / "remotion").write_text("#!/bin/sh\n", "utf-8")
+    remotion_cmd = nm_bin / "remotion.cmd"
+    remotion_cmd.write_text("@echo off\r\n", "utf-8")
+    assert pipeline_common.find_bin("remotion", project_dir=proj) == str(remotion_cmd)
+
+    tool_exe = nm_bin / "mytool.exe"
+    tool_exe.write_bytes(b"MZ")
+    assert pipeline_common.find_bin("mytool", project_dir=proj) == str(tool_exe)
+
+
 # ---------------------------------------------------------------------------
 # render_worker_client tests ([R-01], [R-02], [R-19])
 # ---------------------------------------------------------------------------

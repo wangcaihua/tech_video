@@ -39,6 +39,8 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -263,7 +265,7 @@ def mux_and_verify(
     t_mux_0 = time.perf_counter()
     concat_payload = "\n".join(f"file '{_escape_ffmpeg_concat_path(p)}'" for p in shot_mp4s) + "\n"
     pc.atomic_write_text(concat_txt, concat_payload)
-    tmp_final = out_mp4.with_suffix(".tmp.mp4")
+    tmp_final = out_mp4.with_name(f"{out_mp4.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4")
     tmp_final.unlink(missing_ok=True)
 
     cmd = [
@@ -398,6 +400,7 @@ def _render_shot_with_retry(
     on_worker_closed: Callable[[PersistentRenderWorker], None] | None = None,
     max_worker_restarts: int = 2,
     retry_backoff_base: float = 1.0,
+    abort_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any], PersistentRenderWorker | None]:
     """Check per-shot content-addressed cache or render with retries (persistent worker or CLI)."""
     dst_mp4 = pc.safe_child_path(shots_cache_dir, f"{sid}.mp4")
@@ -414,11 +417,13 @@ def _render_shot_with_retry(
                 "mp4": str(dst_mp4),
             }, worker_inst
 
-    tmp_mp4 = pc.safe_child_path(shots_cache_dir, f"{sid}.tmp.mp4")
+    tmp_mp4 = pc.safe_child_path(shots_cache_dir, f"{sid}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4")
     last_err = ""
     worker_restarts = 0
     total_attempts = retries + 1
     for attempt in range(1, total_attempts + 1):
+        if abort_event is not None and abort_event.is_set():
+            raise RuntimeError(f"Shot {sid} aborted before attempt {attempt}")
         tmp_mp4.unlink(missing_ok=True)
         if worker_inst is not None:
             try:
@@ -434,7 +439,12 @@ def _render_shot_with_retry(
                 _safe_close_worker(failed_worker, force=True)
                 if on_worker_closed is not None:
                     on_worker_closed(failed_worker)
-                if worker_factory is not None and worker_restarts < max_worker_restarts and attempt < total_attempts:
+                if (
+                    worker_factory is not None
+                    and worker_restarts < max_worker_restarts
+                    and attempt < total_attempts
+                    and (abort_event is None or not abort_event.is_set())
+                ):
                     worker_restarts += 1
                     worker_inst = worker_factory()
         else:
@@ -471,7 +481,11 @@ def _render_shot_with_retry(
         tmp_mp4.unlink(missing_ok=True)
         if attempt < total_attempts and retry_backoff_base > 0:
             delay = min(15.0, retry_backoff_base * (2 ** (attempt - 1))) + random.uniform(0.0, 0.25 * retry_backoff_base)
-            time.sleep(delay)
+            if abort_event is not None:
+                if abort_event.wait(delay):
+                    raise RuntimeError(f"Shot {sid} aborted during retry backoff: {last_err}")
+            else:
+                time.sleep(delay)
 
     raise RuntimeError(f"Shot {sid} failed after {total_attempts} attempts: {last_err}")
 
@@ -517,6 +531,26 @@ def _validate_concurrent_chapters(
                 f"Shot {sid!r} references unknown chapterId {cid!r}; "
                 f"available chapters: {sorted(chapter_map)}"
             )
+
+
+def _validate_concurrent_segments(
+    validated_ids: list[str],
+    shots_in: list[dict[str, Any]],
+) -> None:
+    """Fail-fast check that every shot has a non-empty segments list of str or dict."""
+    for sid, shot in zip(validated_ids, shots_in):
+        segs = shot.get("segments")
+        if not isinstance(segs, list) or len(segs) == 0:
+            raise ValueError(f"Shot {sid!r} must contain a non-empty 'segments' array.")
+        for idx, item in enumerate(segs):
+            if not isinstance(item, (str, dict)):
+                raise ValueError(
+                    f"Shot {sid!r} segment[{idx}] must be a str or dict, got {type(item).__name__}."
+                )
+            if isinstance(item, dict) and "text" not in item:
+                raise ValueError(
+                    f"Shot {sid!r} segment[{idx}] object is missing required 'text' field."
+                )
 
 
 def _build_timeline_output(
@@ -583,6 +617,17 @@ def cmd_render_shots(args: argparse.Namespace) -> None:
     total_dur_sec = float(tl["totalDurationSec"])
     shots = tl.get("shots")
     validated_ids = _validate_fps_and_shots(fps, shots, allow_default_id=False)
+    for sid, shot in zip(validated_ids, shots):
+        raw_start = shot.get("startFrame")
+        raw_dur = shot.get("durationInFrames")
+        if isinstance(raw_start, bool) or not isinstance(raw_start, int) or raw_start < 0:
+            raise ValueError(
+                f"Shot {sid!r} has invalid startFrame {raw_start!r}: must be an integer >= 0."
+            )
+        if isinstance(raw_dur, bool) or not isinstance(raw_dur, int) or raw_dur <= 0:
+            raise ValueError(
+                f"Shot {sid!r} has invalid durationInFrames {raw_dur!r}: must be an integer > 0."
+            )
 
     t_pre_0 = time.perf_counter()
     extra_bins = [project_dir / "bin"]
@@ -601,8 +646,7 @@ def cmd_render_shots(args: argparse.Namespace) -> None:
     shots_cache_dir.mkdir(parents=True, exist_ok=True)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    env["PATH"] = f"{project_dir / 'bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    env = pc.build_tool_env(project_dir)
     preflight_ms = round((time.perf_counter() - t_pre_0) * 1000.0, 1)
 
     t_bun_0 = time.perf_counter()
@@ -640,14 +684,43 @@ def cmd_render_shots(args: argparse.Namespace) -> None:
     abort_event = threading.Event()
     by_id: dict[str, dict[str, Any]] = {}
     results_lock = threading.Lock()
+    workers_lock = threading.Lock()
+    active_workers: set[Any] = set()
+
+    def _open_tracked_worker() -> PersistentRenderWorker | None:
+        if abort_event.is_set():
+            return None
+        w = _open_persistent_worker_or_fallback(
+            node_bin, project_dir, bundle_dir, env, args.recycle_browser_every
+        )
+        if w is not None:
+            should_close = False
+            with workers_lock:
+                if abort_event.is_set():
+                    should_close = True
+                else:
+                    active_workers.add(w)
+            if should_close:
+                _safe_close_worker(w, force=True)
+                return None
+        return w
+
+    def _unregister_worker(w: Any) -> None:
+        with workers_lock:
+            active_workers.discard(w)
+
+    def _force_close_all_active_workers() -> None:
+        with workers_lock:
+            to_close = list(active_workers)
+            active_workers.clear()
+        for w in to_close:
+            try:
+                _safe_close_worker(w, force=True)
+            except Exception as exc:  # pragma: no cover
+                print(f"[WARN] Failed to force-close worker: {exc}", file=sys.stderr)
 
     def _render_worker() -> None:
-        def _new_worker() -> PersistentRenderWorker | None:
-            return _open_persistent_worker_or_fallback(
-                node_bin, project_dir, bundle_dir, env, args.recycle_browser_every
-            )
-
-        worker_inst = _new_worker()
+        worker_inst = _open_tracked_worker()
         try:
             while not abort_event.is_set():
                 try:
@@ -691,23 +764,39 @@ def cmd_render_shots(args: argparse.Namespace) -> None:
                         project_dir=project_dir,
                         env=env,
                         expected_fps=fps,
-                        worker_factory=_new_worker,
+                        worker_factory=_open_tracked_worker,
+                        on_worker_closed=_unregister_worker,
+                        abort_event=abort_event,
                     )
-                except Exception:
+                except BaseException:
                     abort_event.set()
+                    _force_close_all_active_workers()
                     raise
                 _log_progress(sid, bool(res["cached"]), res.get("effectiveFps"))
                 with results_lock:
                     by_id[sid] = res
         finally:
             if worker_inst is not None:
-                _safe_close_worker(worker_inst)
+                should_close = False
+                with workers_lock:
+                    if worker_inst in active_workers:
+                        active_workers.discard(worker_inst)
+                        should_close = True
+                if should_close:
+                    _safe_close_worker(worker_inst)
 
     workers = max(1, min(args.workers, len(shots)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(_render_worker) for _ in range(workers)]
-        for fut in futs:
-            fut.result()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_render_worker) for _ in range(workers)]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+    except BaseException:
+        abort_event.set()
+        _force_close_all_active_workers()
+        raise
+    finally:
+        _force_close_all_active_workers()
     shot_results = [by_id[sid] for sid in validated_ids]
 
     render_wall_ms = round((time.perf_counter() - t_ren_0) * 1000.0, 1)
@@ -821,8 +910,7 @@ def _prepare_concurrent_context(args: argparse.Namespace) -> dict[str, Any]:
     ffprobe_bin = find_bin("ffprobe", extra_bins, project_dir=project_dir)
     node_bin = None if args.no_persistent_browser else can_use_persistent_worker(project_dir, extra_bins)
 
-    env = os.environ.copy()
-    env["PATH"] = f"{project_dir / 'bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    env = pc.build_tool_env(project_dir)
 
     board = json.loads(manifest_path.read_text("utf-8"))
     fps = int(board.get("fps", 30))
@@ -848,6 +936,7 @@ def _prepare_concurrent_context(args: argparse.Namespace) -> dict[str, Any]:
 
     chapters_meta, chapter_map, shot_pos_in_chapter = _build_chapters_meta(board, shots_in)
     _validate_concurrent_chapters(validated_ids, shots_in, chapter_map)
+    _validate_concurrent_segments(validated_ids, shots_in)
 
     rules = vm.load_pronunciation_dict(args.pronunciation_dict, board.get("pronunciationDict"))
     force_set = {s.strip() for s in args.force_shots.split(",") if s.strip()}
@@ -942,12 +1031,21 @@ def _run_concurrent_pipeline(
         return bundle_info["error"] or first_render_err or "consumer failure"
 
     def _open_tracked_worker() -> PersistentRenderWorker | None:
+        if abort_event.is_set():
+            return None
         w = _open_persistent_worker_or_fallback(
             node_bin, project_dir, bundle_dir, env, args.recycle_browser_every
         )
         if w is not None:
+            should_close = False
             with workers_lock:
-                active_workers.add(w)
+                if abort_event.is_set():
+                    should_close = True
+                else:
+                    active_workers.add(w)
+            if should_close:
+                _safe_close_worker(w, force=True)
+                return None
         return w
 
     def _unregister_worker(w: Any) -> None:
@@ -1047,6 +1145,7 @@ def _run_concurrent_pipeline(
                         expected_fps=fps,
                         worker_factory=_open_tracked_worker,
                         on_worker_closed=_unregister_worker,
+                        abort_event=abort_event,
                     )
                     res.update({"worker": worker_id, "startAtS": t_start_rel, "endAtS": since_t0()})
                     with results_lock:
@@ -1520,7 +1619,9 @@ def main() -> None:
         else:
             sys.exit(1)
     except Exception as exc:
-        print(f"[tech-video-production] ERROR: {exc}", file=sys.stderr)
+        print(f"[tech-video-production] ERROR ({type(exc).__name__}): {exc}", file=sys.stderr)
+        if os.environ.get("DEBUG") == "1":
+            traceback.print_exc()
         sys.exit(1)
 
 

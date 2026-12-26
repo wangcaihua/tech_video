@@ -436,3 +436,182 @@ def test_concurrent_pipeline_e2e_with_bgm_and_sfx(tmp_path: Path, monkeypatch: p
     assert ch2["durationInFrames"] == s2["durationInFrames"]
     assert ch2["endFrame"] == s2["startFrame"] + s2["durationInFrames"]
     assert ch2["shotCount"] == 1
+
+
+def test_stage_gate_chained_e2e_init_knowledge_storyboard_visual_and_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R-31: Chained E2E test across cmd_init -> cmd_knowledge -> cmd_storyboard -> cmd_visual + cmd_state."""
+    proj = tmp_path / "chained-course"
+    state_file = tmp_path / "pipeline_state.json"
+
+    # 1. cmd_init: scaffold real project from assets/remotion-starter
+    stage_gate.cmd_init(
+        argparse.Namespace(
+            project_dir=str(proj),
+            title="Chained Stage Gate E2E",
+            style_profile=None,
+            theme="dark-tech",
+            hud=None,
+            subtitle=None,
+            surface=None,
+            typography=None,
+            motion=None,
+            background=None,
+            accent=None,
+            density=None,
+            transition=None,
+            chart_style=None,
+            install=False,
+        )
+    )
+    sb_path = proj / "src" / "data" / "storyboard.json"
+    assert (proj / "remotion.config.ts").is_file()
+    assert (proj / "src" / "Root.tsx").is_file()
+    assert sb_path.is_file()
+
+    stage_gate.cmd_state(
+        argparse.Namespace(
+            file=str(state_file),
+            project="chained-course",
+            mode="hitl",
+            step=None,
+            status="PENDING",
+            note="",
+        )
+    )
+    assert state_file.with_suffix(".lock").exists()
+
+    # 2. cmd_knowledge: validate Stage 1 verified_knowledge.json referencing real project file
+    kb_path = tmp_path / "verified_knowledge.json"
+    kb_report_path = tmp_path / "gate_knowledge.json"
+    kb_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "1.0",
+                "topic": "Chained Stage Gate E2E",
+                "modules": [
+                    {
+                        "id": "m1",
+                        "title": "Remotion Entrypoint",
+                        "summary": "Root registers ShotRenderer composition.",
+                        "verifiedBy": "fact-verifier",
+                        "evidence": [
+                            {
+                                "claim": "Root.tsx exists in starter project",
+                                "sourcePath": "src/Root.tsx",
+                                "lineRange": "1-10",
+                                "verified": True,
+                            }
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        "utf-8",
+    )
+    stage_gate.cmd_knowledge(
+        argparse.Namespace(
+            input=str(kb_path),
+            repo_root=str(proj),
+            output=str(kb_report_path),
+        )
+    )
+    kb_report = json.loads(kb_report_path.read_text("utf-8"))
+    assert kb_report["passed"] is True
+    assert kb_report["verifiedClaims"] == 1
+
+    stage_gate.cmd_state(
+        argparse.Namespace(
+            file=str(state_file),
+            project=None,
+            mode="hitl",
+            step="stage1_knowledge",
+            status="APPROVED",
+            note="knowledge verified",
+        )
+    )
+
+    # 3. cmd_storyboard: validate Stage 2 storyboard.json created by cmd_init
+    sb_report_path = tmp_path / "gate_storyboard.json"
+    stage_gate.cmd_storyboard(
+        argparse.Namespace(
+            input=str(sb_path),
+            pronunciation_dict=None,
+            require_templates=True,
+            max_seg_units=50.0,
+            max_custom_ratio=0.25,
+            output=str(sb_report_path),
+        )
+    )
+    sb_report = json.loads(sb_report_path.read_text("utf-8"))
+    assert sb_report["passed"] is True
+    assert sb_report["shotCount"] >= 1
+
+    stage_gate.cmd_state(
+        argparse.Namespace(
+            file=str(state_file),
+            project=None,
+            mode="hitl",
+            step="stage2_storyboard",
+            status="APPROVED",
+            note="storyboard locked",
+        )
+    )
+
+    # 4. cmd_visual: stub local tsc when node_modules is not installed
+    bin_dir = proj / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    tsc_name = "tsc.cmd" if sys.platform == "win32" else "tsc"
+    tsc_stub = bin_dir / tsc_name
+    tsc_stub.write_text("#!/bin/sh\nexit 0\n", "utf-8")
+    tsc_stub.chmod(0o755)
+
+    real_run = subprocess.run
+
+    def _stub_tsc_run(cmd: list[str], **kwargs):
+        if cmd and ("--noEmit" in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _stub_tsc_run)
+
+    vis_report_path = tmp_path / "gate_visual.json"
+    stage_gate.cmd_visual(
+        argparse.Namespace(
+            project_dir=str(proj),
+            storyboard=str(sb_path),
+            composition="ShotRenderer",
+            timeline="src/data/timeline.json",
+            use_shot_renderer=False,
+            capture_stills_dir=None,
+            still_sample_step=1,
+            output=str(vis_report_path),
+        )
+    )
+    vis_report = json.loads(vis_report_path.read_text("utf-8"))
+    assert vis_report["passed"] is True
+    assert vis_report["errorCount"] == 0
+
+    stage_gate.cmd_state(
+        argparse.Namespace(
+            file=str(state_file),
+            project=None,
+            mode="hitl",
+            step="stage3_visual",
+            status="APPROVED",
+            note="visual gate passed",
+        )
+    )
+
+    # 5. Verify pipeline_state.json persistence across all chained stages
+    final_state = json.loads(state_file.read_text("utf-8"))
+    assert final_state["project"] == "chained-course"
+    assert final_state["steps"]["stage1_knowledge"]["status"] == "APPROVED"
+    assert final_state["steps"]["stage1_knowledge"]["note"] == "knowledge verified"
+    assert final_state["steps"]["stage2_storyboard"]["status"] == "APPROVED"
+    assert final_state["steps"]["stage2_storyboard"]["note"] == "storyboard locked"
+    assert final_state["steps"]["stage3_visual"]["status"] == "APPROVED"
+    assert final_state["steps"]["stage3_visual"]["note"] == "visual gate passed"
+    assert final_state["steps"]["stage4_render"]["status"] == "PENDING"

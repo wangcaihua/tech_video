@@ -46,7 +46,8 @@ This unified skill covers both **audio-only voiceover mastering** and **GPU-acce
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-SKILL="$HOME/.gemini/config/plugins/tech-video-studio/skills/tech-video-production"
+# Override SKILL or resolve it relative to your installed plugin directory
+SKILL="${SKILL:-$HOME/.gemini/config/plugins/tech-video-studio/skills/tech-video-production}"
 
 # Bootstrap & Preflight
 uv run "$SKILL/scripts/stage_gate.py" init --project-dir ./my-course --theme dark-tech --install

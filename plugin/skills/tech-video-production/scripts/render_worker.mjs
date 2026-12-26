@@ -40,19 +40,34 @@ const isDarwin = process.platform === 'darwin';
 const isAppleSilicon = isDarwin && process.arch === 'arm64';
 const glRenderer = isDarwin ? 'angle' : undefined;
 const HW_FALLBACK_RE = /videotoolbox|hardware|vtcompression|encoder|session/i;
+const DEFAULT_CLOSE_TIMEOUT_MS = Math.max(50, Number(process.env.RENDER_WORKER_CLOSE_TIMEOUT_MS) || 3000);
 
 let browser = null;
 let jobsSinceOpen = 0;
 
+async function closeBrowserWithTimeout(target_browser, timeoutMs = DEFAULT_CLOSE_TIMEOUT_MS) {
+  if (!target_browser) return;
+  let timer;
+  try {
+    await Promise.race([
+      target_browser.close({silent: true}),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    // ignore close errors
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function ensureBrowser() {
   if (browser && jobsSinceOpen >= args.recycleEvery) {
-    try {
-      await browser.close({silent: true});
-    } catch {
-      // ignore close errors
-    }
+    const oldBrowser = browser;
     browser = null;
     jobsSinceOpen = 0;
+    await closeBrowserWithTimeout(oldBrowser);
   }
   if (!browser) {
     browser = await renderer.openBrowser('chrome', {
@@ -140,20 +155,7 @@ async function shutdown(exitCode = 0) {
   if (browser) {
     const activeBrowser = browser;
     browser = null;
-    const closeTimeoutMs = Math.max(50, Number(process.env.RENDER_WORKER_CLOSE_TIMEOUT_MS) || 3000);
-    let timer;
-    try {
-      await Promise.race([
-        activeBrowser.close({silent: true}),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, closeTimeoutMs);
-        }),
-      ]);
-    } catch {
-      // ignore close errors during shutdown
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    await closeBrowserWithTimeout(activeBrowser);
   }
   process.exit(exitCode);
 }
@@ -163,6 +165,14 @@ process.on('SIGINT', () => {
 });
 process.on('SIGTERM', () => {
   void shutdown(143);
+});
+process.on('unhandledRejection', (err) => {
+  console.error(err);
+  void shutdown(1);
+});
+process.on('uncaughtException', (err) => {
+  console.error(err);
+  void shutdown(1);
 });
 
 (async () => {
@@ -185,16 +195,16 @@ process.on('SIGTERM', () => {
     } catch (err) {
       // Reset browser on error to avoid poisoning subsequent shots
       if (browser) {
-        try {
-          await browser.close({silent: true});
-        } catch {
-          // ignore
-        }
+        const failedBrowser = browser;
         browser = null;
         jobsSinceOpen = 0;
+        await closeBrowserWithTimeout(failedBrowser);
       }
       send({ok: false, id: job.id, error: String(err?.stack || err?.message || err).slice(0, 800)});
     }
   }
   await shutdown(0);
-})();
+})().catch((err) => {
+  console.error(err);
+  void shutdown(1);
+});

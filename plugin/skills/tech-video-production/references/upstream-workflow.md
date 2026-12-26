@@ -31,8 +31,8 @@ Read this reference when producing a new explainer or 45-minute course video fro
       "verifiedBy": "Independent Source-Code Verifier",
       "evidence": [
         {
-          "claim": "Router dispatches EngineKindHibotAgent to native Go loop",
-          "sourcePath": "hibot-engine/internal/application/messagerouting/router.go",
+          "claim": "Router dispatches EngineKindRouterAgent to native Go loop",
+          "sourcePath": "acme-router/internal/application/messagerouting/router.go",
           "lineRange": "L202-L208",
           "verified": true
         }
@@ -43,7 +43,7 @@ Read this reference when producing a new explainer or 45-minute course video fro
 ```
 - **Code Gate**:
 ```bash
-uv run ~/.agents/skills/tech-video-production/scripts/stage_gate.py knowledge \
+uv run <skill-dir>/scripts/stage_gate.py knowledge \
   --input out/verified_knowledge.json \
   --repo-root /path/to/repo \
   --output out/gate_stage1.json
@@ -96,7 +96,7 @@ uv run ~/.agents/skills/tech-video-production/scripts/stage_gate.py knowledge \
   - Checkpoint 2 交付的 `02_storyboard_for_approval.md` 表格必须展示每句的联动模式与目标（直接对应 `avSyncMap`）。
 - **Code Gate** (checks schema, FK integrity, subtitle `<= 50` units overflow guard, `templateProps` completeness, custom-shot ratio `<= 25%`, 8-template A/V Sync `focus` & `avSyncMap` verification, Stage 2B `glossary`/`continuityReviewed`/duplicate-title checks, engagement `pacingSummary`, and Mandarin polyphone watchlist pre-scan):
 ```bash
-uv run ~/.agents/skills/tech-video-production/scripts/stage_gate.py storyboard \
+uv run <skill-dir>/scripts/stage_gate.py storyboard \
   --input src/data/storyboard.json \
   --require-templates \
   --output out/gate_stage2.json
@@ -130,7 +130,7 @@ Reserve bespoke TSX components strictly for signature hero animations (e.g., com
 0. **Bootstrap New Projects Instantly**: Copy `assets/remotion-starter/` into your project directory (`npm install`) to get `remotion.config.ts`, `ShellHUD.tsx`, all 9 templates in `TemplateRegistry.tsx`, exact Bezier math (`src/utils/geometry.ts`), visual continuity camera/transitions (`src/utils/continuity.ts`), and `ShotRenderer` out of the box.
 1. **Zero-TTS Look-Dev Code Gate + Parallel Keyframe Capture** (no `timeline.json` or TTS needed yet):
 ```bash
-uv run ~/.agents/skills/tech-video-production/scripts/stage_gate.py visual \
+uv run <skill-dir>/scripts/stage_gate.py visual \
   --project-dir . \
   --storyboard src/data/storyboard.json \
   --capture-stills-dir out/qa_stills \

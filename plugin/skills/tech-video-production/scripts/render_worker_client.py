@@ -31,9 +31,12 @@ _PG_SIGTERM_GRACE_SEC = 1.5
 
 def find_remotion_cmd(project_dir: Path, extra_dirs: list[Path] | None = None) -> list[str]:
     """Prefer direct `node_modules/.bin/remotion` (skips npx overhead), falling back to `npx`."""
-    direct = project_dir / "node_modules" / ".bin" / "remotion"
-    if direct.is_file():
-        return [str(direct)]
+    bin_dir = project_dir / "node_modules" / ".bin"
+    direct_names = ("remotion.cmd", "remotion.exe", "remotion") if sys.platform == "win32" else ("remotion",)
+    for name in direct_names:
+        direct = bin_dir / name
+        if direct.is_file():
+            return [str(direct)]
     extra = [str(d) for d in (extra_dirs or [])]
     extra.append(str(project_dir / "node_modules" / ".bin"))
     try:
@@ -115,6 +118,8 @@ class PersistentRenderWorker:
         handshake_timeout_sec: float = WORKER_HANDSHAKE_TIMEOUT_SEC,
     ) -> None:
         worker_script = SCRIPTS_DIR / "render_worker.mjs"
+        self._close_lock = threading.Lock()
+        self._closed = False
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
         self._stdout_queue: queue.Queue[str | None] = queue.Queue()
         popen_kwargs: dict[str, Any] = {
@@ -141,6 +146,7 @@ class PersistentRenderWorker:
             ],
             **popen_kwargs,
         )
+        self._pgid: int | None = self.proc.pid if os.name == "posix" else None
         self._stderr_thread = threading.Thread(target=self._drain_stderr, name="worker-stderr-drain", daemon=True)
         self._stdout_thread = threading.Thread(target=self._drain_stdout, name="worker-stdout-drain", daemon=True)
         self._stderr_thread.start()
@@ -171,31 +177,44 @@ class PersistentRenderWorker:
 
     def _terminate_process_group(self, *, grace_sec: float = _PG_SIGTERM_GRACE_SEC) -> None:
         """Terminate worker and all child processes (e.g. headless Chromium) cleanly."""
-        if self.proc.poll() is not None:
-            return
-        if os.name == "posix" and hasattr(os, "killpg") and hasattr(os, "getpgid"):
-            try:
-                pgid = os.getpgid(self.proc.pid)
-            except (ProcessLookupError, OSError):  # pragma: no cover
+        if os.name == "posix" and hasattr(os, "killpg"):
+            pgid = self._pgid
+            if pgid is None:
                 return
             try:
                 os.killpg(pgid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):  # pragma: no cover
+            except (ProcessLookupError, OSError):
+                if self.proc.poll() is None:
+                    try:
+                        self.proc.wait(timeout=grace_sec)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
                 return
-            try:
-                self.proc.wait(timeout=grace_sec)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
             if self.proc.poll() is None:
                 try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, OSError):  # pragma: no cover
+                    self.proc.wait(timeout=grace_sec)
+                except (subprocess.TimeoutExpired, OSError):
                     pass
+            else:
+                deadline = time.monotonic() + min(grace_sec, 0.25)
+                while time.monotonic() < deadline:
+                    try:
+                        os.killpg(pgid, 0)
+                    except (ProcessLookupError, OSError):
+                        return
+                    time.sleep(0.02)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+            if self.proc.poll() is None:
                 try:
                     self.proc.wait(timeout=3)
                 except (subprocess.TimeoutExpired, OSError):  # pragma: no cover
                     pass
         else:  # pragma: no cover - non-POSIX fallback
+            if self.proc.poll() is not None:
+                return
             try:
                 self.proc.terminate()
             except OSError:
@@ -215,30 +234,34 @@ class PersistentRenderWorker:
                     pass
 
     def close(self, *, force: bool = False) -> None:
-        if self.proc.stdin and not self.proc.stdin.closed:
-            if not force:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self.proc.stdin and not self.proc.stdin.closed:
+                if not force:
+                    try:
+                        self.proc.stdin.write('{"type":"quit"}\n')
+                        self.proc.stdin.flush()
+                    except (BrokenPipeError, OSError, ValueError):  # pragma: no cover
+                        pass
                 try:
-                    self.proc.stdin.write('{"type":"quit"}\n')
-                    self.proc.stdin.flush()
-                except (BrokenPipeError, OSError, ValueError):  # pragma: no cover
-                    pass
-            try:
-                self.proc.stdin.close()
-            except OSError:  # pragma: no cover
-                pass
-        if force:
-            self._terminate_process_group(grace_sec=_PG_SIGTERM_GRACE_SEC)
-        else:
-            try:
-                self.proc.wait(timeout=5)
-            except (subprocess.TimeoutExpired, OSError):
-                self._terminate_process_group(grace_sec=_PG_SIGTERM_GRACE_SEC)
-        for stream in (self.proc.stdout, self.proc.stderr):
-            if stream is not None and not stream.closed:
-                try:
-                    stream.close()
+                    self.proc.stdin.close()
                 except OSError:  # pragma: no cover
                     pass
-        for thr in (self._stdout_thread, self._stderr_thread):
-            if thr.is_alive():
-                thr.join(timeout=1.0)
+            if force:
+                self._terminate_process_group(grace_sec=_PG_SIGTERM_GRACE_SEC)
+            else:
+                try:
+                    self.proc.wait(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    self._terminate_process_group(grace_sec=_PG_SIGTERM_GRACE_SEC)
+            for stream in (self.proc.stdout, self.proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:  # pragma: no cover
+                        pass
+            for thr in (self._stdout_thread, self._stderr_thread):
+                if thr.is_alive():
+                    thr.join(timeout=1.0)

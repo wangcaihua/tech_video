@@ -4,11 +4,10 @@ End-to-end multi-agent plugin for producing 10–45 minute technical explainer a
 
 ## Introduction
 
-<video src="./assets/tech-video-studio-intro.mp4" controls width="100%">
-  Your browser does not support inline video playback. You can <a href="./assets/tech-video-studio-intro.mp4">watch or download the intro video here</a>.
-</video>
+[![Watch Tech Video Studio Intro](assets/tech-video-studio-intro-poster.png)](assets/tech-video-studio-intro.mp4)
 
-> If your Markdown viewer does not render inline HTML `<video>`, open [assets/tech-video-studio-intro.mp4](assets/tech-video-studio-intro.mp4) directly.
+> 点击封面打开并播放/下载 [assets/tech-video-studio-intro.mp4](assets/tech-video-studio-intro.mp4)（3分38秒，1080p）。
+> *(GitHub 会过滤指向仓库相对路径的 HTML `<video>` 标签；如需在 GitHub README 页面内直接内嵌播放，可在 GitHub 网页编辑 `README.md` 时将 `assets/tech-video-studio-intro.mp4` 拖入编辑框，替换为 GitHub 自动生成的 `https://github.com/user-attachments/assets/...` 链接。)*
 
 ## Documentation
 
@@ -25,7 +24,8 @@ End-to-end multi-agent plugin for producing 10–45 minute technical explainer a
 │   └── skills/
 │       └── remotion-env-setup/         # Auto-discovered skill for one-shot environment setup
 ├── assets/
-│   └── tech-video-studio-intro.mp4     # Project intro demo video
+│   ├── tech-video-studio-intro.mp4         # Project intro demo video
+│   └── tech-video-studio-intro-poster.png  # Intro video cover image for GitHub README
 ├── docs/                               # Project documentation
 └── plugin/
     ├── plugin.json                     # Antigravity plugin manifest
@@ -66,10 +66,13 @@ Or copy `plugin/` into `~/.gemini/config/plugins/tech-video-studio`.
 
 ### 3. Running Tests
 
-```bash
-# Python tests
-uv run --with pytest pytest plugin/tests/
+本地终端一键全量确认命令（验证全部 Python 测试含 loopback HTTP，以及 Node.js / Remotion 测试）：
 
-# Node.js / Remotion tests
+```bash
+# 1. 全量 Python 测试（含 loopback HTTP）
+uv run --python 3.12 --with pytest --with 'edge-tts>=7,<8' --with 'miniaudio>=1.60,<2' --with 'numpy>=2,<3' --with 'scipy>=1.14,<2' --with 'soundfile>=0.12.1,<1' --with 'mcp>=1.8.0,<2' pytest plugin/tests/ -q
+
+# 2. 全量 Node.js / Remotion 测试
+(cd plugin/skills/tech-video-production/assets/remotion-starter && npm install)
 node --test plugin/tests/*.mjs
 ```

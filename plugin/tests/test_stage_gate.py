@@ -296,7 +296,7 @@ def test_cmd_doctor_writes_report_and_handles_missing_tools(tmp_path: Path, monk
     out_path = tmp_path / "doctor.json"
 
     # Pretend all required tools are missing
-    monkeypatch.setattr(sg.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
     orig_is_file = Path.is_file
 
     def _fake_is_file(self: Path) -> bool:
@@ -374,7 +374,7 @@ def test_cmd_visual_cleans_temp_dirs_and_passes_timeouts(tmp_path: Path, monkeyp
                     Path(tok).write_bytes(b"\x89PNG\r\n\x1a\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sg.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
 
     sg.cmd_visual(
         argparse.Namespace(
@@ -441,7 +441,7 @@ def test_cmd_visual_blocks_shot_id_traversal(tmp_path: Path, monkeypatch: pytest
     def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sg.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
 
     with pytest.raises(SystemExit) as exc:
         sg.cmd_visual(
@@ -604,7 +604,7 @@ def test_cmd_visual_persistent_worker_reuse_and_cli_fallback(
                     Path(tok).write_bytes(b"\x89PNG\r\n\x1a\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sg.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
 
     sg.cmd_visual(
         argparse.Namespace(
@@ -1473,7 +1473,7 @@ def test_cmd_visual_uses_render_worker_client_without_video_pipeline(
 
     monkeypatch.setattr(sg, "_import_render_worker_client", lambda: _FakeRWC)
     monkeypatch.setattr(
-        sg.subprocess,
+        subprocess,
         "run",
         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
     )
@@ -1657,7 +1657,7 @@ def test_cmd_visual_rejects_non_positive_fps_and_handles_missing_chapter_fields(
                     Path(tok).write_bytes(b"\x89PNG\r\n\x1a\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sg.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
 
     # Case 1: fps <= 0 -> error invalid_fps
     sb_bad_fps = proj / "src" / "data" / "sb_bad_fps.json"
@@ -1836,7 +1836,7 @@ def test_cmd_visual_rejects_offline_cdn_and_katex_violations(
         "utf-8",
     )
     monkeypatch.setattr(
-        sg.subprocess,
+        subprocess,
         "run",
         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
     )
@@ -1978,9 +1978,9 @@ def test_scaffold_init_doctor_state_edge_cases(
     # Re-running init must NOT overwrite existing storyboard.json
     sb_path.write_text(json.dumps({"title": "PRESERVED"}), "utf-8")
     npm_calls: list[list[str]] = []
-    monkeypatch.setattr(sg.shutil, "which", lambda n: "/usr/bin/npm" if n == "npm" else None)
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/npm" if n == "npm" else None)
     monkeypatch.setattr(
-        sg.subprocess,
+        subprocess,
         "run",
         lambda cmd, **kw: (npm_calls.append(cmd), subprocess.CompletedProcess(cmd, 0))[1],
     )
@@ -1999,7 +1999,7 @@ def test_scaffold_init_doctor_state_edge_cases(
     assert npm_calls == [["/usr/bin/npm", "install"]]
 
     # --install when npm is missing -> RuntimeError
-    monkeypatch.setattr(sg.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(shutil, "which", lambda _n: None)
     with pytest.raises(RuntimeError, match="npm not found"):
         sg.cmd_init(
             argparse.Namespace(
@@ -2026,7 +2026,7 @@ def test_scaffold_init_doctor_state_edge_cases(
     for name in ("ffmpeg", "ffprobe"):
         (comp_dir / name).write_text("#!/bin/sh\n", "utf-8")
 
-    monkeypatch.setattr(sg.shutil, "which", lambda n: str(fake_uv) if n == "uv" else None)
+    monkeypatch.setattr(shutil, "which", lambda n: str(fake_uv) if n == "uv" else None)
     orig_is_file = Path.is_file
 
     def _hide_sys_bins(self: Path) -> bool:
@@ -2051,7 +2051,7 @@ def test_visual_error_branches_tsc_bundle_timeline_and_worker(
     # 1. Missing remotion.config.ts, missing Root.tsx, missing storyboard, tsc_not_found
     empty_proj = tmp_path / "empty_proj"
     empty_proj.mkdir()
-    monkeypatch.setattr(sg.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(shutil, "which", lambda _n: None)
     out1 = tmp_path / "rep1.json"
     with pytest.raises(SystemExit) as exc:
         sg.cmd_visual(
@@ -2098,7 +2098,7 @@ def test_visual_error_branches_tsc_bundle_timeline_and_worker(
         "utf-8",
     )
     monkeypatch.setattr(
-        sg.subprocess,
+        subprocess,
         "run",
         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="TS error", stderr=""),
     )
@@ -2127,7 +2127,7 @@ def test_visual_error_branches_tsc_bundle_timeline_and_worker(
     def _tsc_timeout(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd, 120)
 
-    monkeypatch.setattr(sg.subprocess, "run", _tsc_timeout)
+    monkeypatch.setattr(subprocess, "run", _tsc_timeout)
     out3 = tmp_path / "rep3.json"
     with pytest.raises(SystemExit):
         sg.cmd_visual(
@@ -2150,7 +2150,7 @@ def test_visual_error_branches_tsc_bundle_timeline_and_worker(
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="webpack err")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sg.subprocess, "run", _bundle_fail)
+    monkeypatch.setattr(subprocess, "run", _bundle_fail)
     out4 = tmp_path / "rep4.json"
     with pytest.raises(SystemExit):
         sg.cmd_visual(
@@ -2172,7 +2172,7 @@ def test_visual_error_branches_tsc_bundle_timeline_and_worker(
             raise subprocess.TimeoutExpired(cmd, 300)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sg.subprocess, "run", _bundle_timeout)
+    monkeypatch.setattr(subprocess, "run", _bundle_timeout)
     out5 = tmp_path / "rep5.json"
     with pytest.raises(SystemExit):
         sg.cmd_visual(
@@ -2190,7 +2190,7 @@ def test_visual_error_branches_tsc_bundle_timeline_and_worker(
     assert any(e["issue"] == "still_bundle_timeout" for e in json.loads(out5.read_text("utf-8"))["errors"])
 
     # Missing timeline and no storyboard
-    monkeypatch.setattr(sg.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
     out6 = tmp_path / "rep6.json"
     with pytest.raises(SystemExit):
         sg.cmd_visual(
@@ -2254,7 +2254,7 @@ def test_visual_error_branches_tsc_bundle_timeline_and_worker(
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="still failed")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sg.subprocess, "run", _still_cli_err)
+    monkeypatch.setattr(subprocess, "run", _still_cli_err)
     out7 = tmp_path / "rep7.json"
     with pytest.raises(SystemExit):
         sg.cmd_visual(
@@ -2543,9 +2543,394 @@ def test_stage_gate_main_cli_dispatch_and_error_handling(
     sg.main(["state", "--file", str(tmp_path / "st.json")])
     assert called == ["cmd_studio", "cmd_init", "cmd_doctor", "cmd_knowledge", "cmd_storyboard", "cmd_visual", "cmd_state"]
 
-    # Exception in command prints [stage_gate] ERROR: to stderr and exits 1
+    # Exception in command prints [stage_gate] ERROR (<Type>): to stderr and exits 1
     monkeypatch.setattr(sg, "cmd_doctor", lambda _args: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.delenv("DEBUG", raising=False)
     with pytest.raises(SystemExit) as exc:
         sg.main(["doctor"])
     assert exc.value.code == 1
-    assert "[stage_gate] ERROR: boom" in capsys.readouterr().err
+    err_out = capsys.readouterr().err
+    assert "[stage_gate] ERROR (RuntimeError): boom" in err_out
+    assert "Traceback" not in err_out
+
+    # With DEBUG=1, traceback is also printed
+    monkeypatch.setenv("DEBUG", "1")
+    with pytest.raises(SystemExit) as exc2:
+        sg.main(["doctor"])
+    assert exc2.value.code == 1
+    err_debug = capsys.readouterr().err
+    assert "[stage_gate] ERROR (RuntimeError): boom" in err_debug
+    assert "Traceback" in err_debug
+
+
+# ---------------------------------------------------------------------------
+# R-09: cmd_state locking & malformed state validation
+# ---------------------------------------------------------------------------
+def test_cmd_state_uses_file_lock_and_rejects_malformed_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import concurrent.futures
+
+    sg = _load_stage_gate()
+    state_file = tmp_path / "pipeline_state.json"
+
+    lock_paths: list[Path] = []
+    orig_lock = sg.pc.file_lock
+
+    def _spy_lock(lock_path: Path, *args: Any, **kwargs: Any):
+        lock_paths.append(Path(lock_path))
+        return orig_lock(lock_path, *args, **kwargs)
+
+    monkeypatch.setattr(sg.pc, "file_lock", _spy_lock)
+
+    sg.cmd_state(
+        argparse.Namespace(
+            file=str(state_file),
+            project="lock-proj",
+            mode="hitl",
+            step=None,
+            status="APPROVED",
+            note="",
+        )
+    )
+    assert state_file.with_suffix(".lock") in lock_paths
+
+    # Concurrent updates to different steps should not lose updates
+    steps_to_update = ["stage1_knowledge", "stage2_storyboard", "stage3_visual", "stage4_render"]
+
+    def _update(step_name: str) -> None:
+        sg.cmd_state(
+            argparse.Namespace(
+                file=str(state_file),
+                project=None,
+                mode="hitl",
+                step=step_name,
+                status="APPROVED",
+                note=f"done-{step_name}",
+            )
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_update, steps_to_update))
+
+    persisted = json.loads(state_file.read_text("utf-8"))
+    for step_name in steps_to_update:
+        assert persisted["steps"][step_name]["status"] == "APPROVED"
+
+    # Malformed state files raise ValueError
+    for bad_payload in ("[]", '"not-a-dict"', '{"project": "x"}', '{"steps": []}'):
+        bad_file = tmp_path / "bad_state.json"
+        bad_file.write_text(bad_payload, "utf-8")
+        with pytest.raises(ValueError, match="Malformed"):
+            sg.cmd_state(
+                argparse.Namespace(
+                    file=str(bad_file),
+                    project=None,
+                    mode="hitl",
+                    step="stage1_knowledge",
+                    status="APPROVED",
+                    note="",
+                )
+            )
+
+
+# ---------------------------------------------------------------------------
+# R-11: Windows PATH (build_tool_env) & .cmd/.exe resolution
+# ---------------------------------------------------------------------------
+def test_cmd_visual_uses_build_tool_env_and_windows_cmd_bins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sg = _load_stage_gate()
+    proj = tmp_path / "win_proj"
+    (proj / "src" / "data").mkdir(parents=True)
+    (proj / "node_modules" / ".bin").mkdir(parents=True)
+    (proj / "remotion.config.ts").write_text(
+        "setChromiumOpenGlRenderer('angle'); setHardwareAcceleration('if-possible');\n",
+        "utf-8",
+    )
+    (proj / "src" / "Root.tsx").write_text("export const Root = () => 'ShotRenderer';\n", "utf-8")
+    (proj / "node_modules" / ".bin" / "tsc.cmd").write_text("@echo off\r\nexit /b 0\r\n", "utf-8")
+    (proj / "node_modules" / ".bin" / "remotion.cmd").write_text("@echo off\r\nexit /b 0\r\n", "utf-8")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("PATH", "C:\\Windows\\System32")
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    env_calls: list[Path | None] = []
+    orig_build_env = sg.pc.build_tool_env
+
+    def _spy_build_env(project_dir: Path | None = None, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        env_calls.append(project_dir)
+        return orig_build_env(project_dir, base_env)
+
+    monkeypatch.setattr(sg.pc, "build_tool_env", _spy_build_env)
+
+    recorded_cmds: list[list[str]] = []
+    recorded_envs: list[dict[str, str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        if "env" in kwargs and isinstance(kwargs["env"], dict):
+            recorded_envs.append(kwargs["env"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    out_path = tmp_path / "win_visual_report.json"
+    sg.cmd_visual(
+        argparse.Namespace(
+            project_dir=str(proj),
+            storyboard=None,
+            composition="ShotRenderer",
+            timeline="src/data/timeline.json",
+            use_shot_renderer=False,
+            capture_stills_dir=None,
+            still_sample_step=1,
+            output=str(out_path),
+        )
+    )
+    report = json.loads(out_path.read_text("utf-8"))
+    assert report["passed"] is True
+    assert len(env_calls) == 1 and env_calls[0] == proj.resolve()
+    assert len(recorded_cmds) == 1
+    assert recorded_cmds[0][0].endswith("tsc.cmd")
+    assert "/opt/homebrew/bin" not in recorded_envs[0].get("PATH", "")
+
+
+def test_cmd_doctor_windows_exe_and_cmd_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sg = _load_stage_gate()
+    proj = tmp_path / "win_doc_proj"
+    (proj / "node_modules" / ".bin").mkdir(parents=True)
+    comp_dir = proj / "node_modules" / "@remotion" / "compositor-win32-x64-msvc"
+    comp_dir.mkdir(parents=True)
+    (proj / "node_modules" / "@remotion" / "renderer").mkdir(parents=True)
+
+    fake_uv = tmp_path / "uv.exe"
+    fake_uv.write_text("exe", "utf-8")
+    (proj / "node_modules" / ".bin" / "node.exe").write_text("exe", "utf-8")
+    (proj / "node_modules" / ".bin" / "npx.cmd").write_text("cmd", "utf-8")
+    (comp_dir / "ffmpeg.exe").write_text("exe", "utf-8")
+    (comp_dir / "ffprobe.exe").write_text("exe", "utf-8")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "which", lambda n: str(fake_uv) if n == "uv.exe" else None)
+
+    capsys.readouterr()
+    sg.cmd_doctor(argparse.Namespace(project_dir=str(proj), output=None))
+    doc_out = json.loads(capsys.readouterr().out)
+    assert doc_out["passed"] is True
+    assert doc_out["checks"]["uv"].endswith("uv.exe")
+    assert doc_out["checks"]["node"].endswith("node.exe")
+    assert doc_out["checks"]["npx"].endswith("npx.cmd")
+    assert doc_out["checks"]["ffmpeg"].endswith("ffmpeg.exe")
+    assert doc_out["checks"]["ffprobe"].endswith("ffprobe.exe")
+
+
+# ---------------------------------------------------------------------------
+# R-12: Malformed JSON schemas in cmd_knowledge & cmd_storyboard
+# ---------------------------------------------------------------------------
+def test_cmd_knowledge_malformed_json_schema_writes_report_without_crashing(tmp_path: Path) -> None:
+    sg = _load_stage_gate()
+
+    # 1. Root is a list instead of dict
+    kb1 = tmp_path / "kb_list.json"
+    out1 = tmp_path / "kb_list_out.json"
+    kb1.write_text('["not", "an", "object"]', "utf-8")
+    with pytest.raises(SystemExit) as exc1:
+        sg.cmd_knowledge(argparse.Namespace(input=str(kb1), repo_root=None, output=str(out1)))
+    assert exc1.value.code == 1
+    rep1 = json.loads(out1.read_text("utf-8"))
+    assert rep1["passed"] is False
+    assert any(e["issue"] == "invalid_root_type" for e in rep1["errors"])
+
+    # 2. Non-dict items in modules and evidence
+    kb2 = tmp_path / "kb_bad_items.json"
+    out2 = tmp_path / "kb_bad_items_out.json"
+    kb2.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "1.0",
+                "topic": "Malformed Items",
+                "modules": [
+                    "not-a-module-dict",
+                    {
+                        "id": "m1",
+                        "title": "Valid Module",
+                        "summary": "Summary",
+                        "evidence": ["not-an-evidence-dict", 42],
+                    },
+                ],
+            }
+        ),
+        "utf-8",
+    )
+    with pytest.raises(SystemExit) as exc2:
+        sg.cmd_knowledge(argparse.Namespace(input=str(kb2), repo_root=None, output=str(out2)))
+    assert exc2.value.code == 1
+    rep2 = json.loads(out2.read_text("utf-8"))
+    assert rep2["passed"] is False
+    issues2 = {e["issue"] for e in rep2["errors"]}
+    assert "invalid_module_type" in issues2
+    assert "invalid_evidence_item_type" in issues2
+
+
+def test_cmd_storyboard_malformed_json_schema_writes_report_without_crashing(tmp_path: Path) -> None:
+    sg = _load_stage_gate()
+
+    # 1. Root is a list instead of dict
+    sb1 = tmp_path / "sb_list.json"
+    out1 = tmp_path / "sb_list_out.json"
+    sb1.write_text('["not", "a", "storyboard"]', "utf-8")
+    with pytest.raises(SystemExit) as exc1:
+        sg.cmd_storyboard(
+            argparse.Namespace(
+                input=str(sb1),
+                pronunciation_dict=None,
+                require_templates=False,
+                max_seg_units=50.0,
+                max_custom_ratio=0.25,
+                output=str(out1),
+            )
+        )
+    assert exc1.value.code == 1
+    rep1 = json.loads(out1.read_text("utf-8"))
+    assert rep1["passed"] is False
+    assert any(e["issue"] == "invalid_root_type" for e in rep1["errors"])
+
+    # 2. Non-dict items in shots and non-(str|dict) items in segments
+    sb2 = tmp_path / "sb_bad_items.json"
+    out2 = tmp_path / "sb_bad_items_out.json"
+    sb2.write_text(
+        json.dumps(
+            {
+                "title": "Malformed Shots",
+                "chapters": [{"id": "ch1", "title": "Ch1"}],
+                "shots": [
+                    "not-a-shot-dict",
+                    {
+                        "id": "shot-01",
+                        "chapterId": "ch1",
+                        "title": "Has Bad Segment",
+                        "template": "title-hero",
+                        "templateProps": {"headline": "H", "subtitle": "S"},
+                        "segments": [123, {"text": "这是一段正常的中文讲解字幕。"}],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        "utf-8",
+    )
+    with pytest.raises(SystemExit) as exc2:
+        sg.cmd_storyboard(
+            argparse.Namespace(
+                input=str(sb2),
+                pronunciation_dict=None,
+                require_templates=True,
+                max_seg_units=50.0,
+                max_custom_ratio=0.25,
+                output=str(out2),
+            )
+        )
+    assert exc2.value.code == 1
+    rep2 = json.loads(out2.read_text("utf-8"))
+    assert rep2["passed"] is False
+    issues2 = {e["issue"] for e in rep2["errors"]}
+    assert "invalid_shot_type" in issues2
+    assert "invalid_segment_type" in issues2
+
+
+# ---------------------------------------------------------------------------
+# R-28: Observability & error handling
+# ---------------------------------------------------------------------------
+def test_visual_offline_assets_warns_on_unicode_decode_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sg = _load_stage_gate()
+    proj = tmp_path / "proj_bad_utf8"
+    _make_minimal_remotion_project(proj)
+    (proj / "src" / "corrupt.tsx").write_bytes(b"\xff\xfe\x00\x80invalid utf8")
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    )
+
+    out_path = tmp_path / "visual_utf8_report.json"
+    sg.cmd_visual(
+        argparse.Namespace(
+            project_dir=str(proj),
+            storyboard=None,
+            composition="ShotRenderer",
+            timeline="src/data/timeline.json",
+            use_shot_renderer=False,
+            capture_stills_dir=None,
+            still_sample_step=1,
+            output=str(out_path),
+        )
+    )
+    report = json.loads(out_path.read_text("utf-8"))
+    assert report["passed"] is True
+    assert any(
+        w["scope"].endswith("corrupt.tsx") and w["issue"] == "unreadable_source_file"
+        for w in report["warnings"]
+    )
+
+
+def test_studio_http_read_json_body_distinguishes_oserror_from_invalid_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sg = _load_stage_gate()
+    styles_dir = tmp_path / "styles"
+    html_file = tmp_path / "app.html"
+    html_file.write_text("<html><head></head><body>ok</body></html>", "utf-8")
+
+    server, token = sg.create_studio_server(styles_dir=styles_dir, html_path=html_file, port=0)
+    try:
+        port = server.server_address[1]
+
+        def _invoke_post(rfile_obj: Any, content_len: int) -> tuple[int, dict[str, Any]]:
+            handler = object.__new__(server.RequestHandlerClass)
+            handler.command = "POST"
+            handler.path = "/api/styles"
+            handler.server = server
+            handler.headers = {
+                "Host": f"127.0.0.1:{port}",
+                "Origin": f"http://127.0.0.1:{port}",
+                "X-Studio-Token": token,
+                "Content-Type": "application/json",
+                "Content-Length": str(content_len),
+            }
+            handler.rfile = rfile_obj
+            buf = io.BytesIO()
+            status_box: list[int] = []
+            handler.wfile = buf
+            handler.send_response = lambda code, _msg=None: status_box.append(code)
+            handler.send_header = lambda _k, _v: None
+            handler.end_headers = lambda: None
+            handler.do_POST()
+            return status_box[0], json.loads(buf.getvalue().decode("utf-8"))
+
+        class _BrokenRFile:
+            def read(self, _n: int) -> bytes:
+                raise OSError("connection reset by peer")
+
+        capsys.readouterr()
+        code_io, body_io = _invoke_post(_BrokenRFile(), 16)
+        err_io = capsys.readouterr().err
+        assert code_io == 400
+        assert body_io["error"] == "read_error"
+        assert "WARN" in err_io
+
+        code_json, body_json = _invoke_post(io.BytesIO(b"{invalid json"), 13)
+        assert code_json == 400
+        assert body_json["error"] == "invalid_json"
+    finally:
+        server.server_close()
+
+
+def test_stage_gate_has_no_unused_shutil_or_subprocess_imports() -> None:
+    sg = _load_stage_gate()
+    assert not hasattr(sg, "shutil")
+    assert not hasattr(sg, "subprocess")

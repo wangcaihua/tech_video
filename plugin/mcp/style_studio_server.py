@@ -17,6 +17,7 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import os
@@ -135,14 +136,14 @@ def create_mcp_server(store: StyleStore | None = None) -> FastMCP:
             }
         },
     )
-    def style_studio_html() -> str:
-        return store.read_app_html()
+    async def style_studio_html() -> str:
+        return await asyncio.to_thread(store.read_app_html)
 
     @server.tool(name="open_style_studio", title="Style Studio", meta=PANE_META)
-    def open_style_studio(project_dir: str = "") -> CallToolResult:
+    async def open_style_studio(project_dir: str = "") -> CallToolResult:
         """Open the interactive WYSIWYG Style Studio to browse 12 presets, customize 13 dimensions, save reusable styles, and apply directly to a project."""
-        custom_styles = store.list_custom_styles()
-        active = store.read_active_style(project_dir)
+        custom_styles = await asyncio.to_thread(store.list_custom_styles)
+        active = await asyncio.to_thread(store.read_active_style, project_dir)
         payload = {
             "projectDir": project_dir,
             "stylesDir": str(store.styles_dir),
@@ -160,10 +161,10 @@ def create_mcp_server(store: StyleStore | None = None) -> FastMCP:
         )
 
     @server.tool(name="get_active_style", title="Get Active Video Style")
-    def get_active_style(project_dir: str = "") -> CallToolResult:
+    async def get_active_style(project_dir: str = "") -> CallToolResult:
         """Read the currently active 13-dimension video style profile (from project storyboard.json or global active_style.json)."""
-        active = store.read_active_style(project_dir)
-        custom_styles = store.list_custom_styles()
+        active = await asyncio.to_thread(store.read_active_style, project_dir)
+        custom_styles = await asyncio.to_thread(store.list_custom_styles)
         payload = {
             "activeStyle": active,
             "availableCustomStyles": [s["name"] for s in custom_styles],
@@ -176,7 +177,7 @@ def create_mcp_server(store: StyleStore | None = None) -> FastMCP:
         )
 
     @server.tool(name="app_save_style", meta=APP_ONLY_META)
-    def app_save_style(name: str, dimensions: dict[str, Any]) -> CallToolResult:
+    async def app_save_style(name: str, dimensions: dict[str, Any]) -> CallToolResult:
         """App-only tool: save or update a custom 13-dimension style profile to disk."""
         safe, name_err = validate_style_name(name, allow_builtin=False)
         if name_err is not None or safe is None:
@@ -187,43 +188,45 @@ def create_mcp_server(store: StyleStore | None = None) -> FastMCP:
             logger.warning("app_save_style rejected dimensions: %s", dims_err)
             return _error_result(dims_err or "Invalid dimensions")
         try:
-            dst, profile = store.save_style(safe, cleaned_dims)
+            dst, profile = await asyncio.to_thread(store.save_style, safe, cleaned_dims)
         except OSError as exc:
             logger.warning("app_save_style failed for '%s': %s", safe, exc)
             return _error_result(f"Failed to save style '{safe}': {exc}")
+        custom_styles = await asyncio.to_thread(store.list_custom_styles)
         return CallToolResult(
             content=[TextContent(type="text", text=f"Saved style '{safe}' to {dst}")],
             structuredContent={
                 "ok": True,
                 "path": str(dst),
                 "profile": profile,
-                "customStyles": store.list_custom_styles(),
+                "customStyles": custom_styles,
             },
         )
 
     @server.tool(name="app_delete_style", meta=APP_ONLY_META)
-    def app_delete_style(name: str) -> CallToolResult:
+    async def app_delete_style(name: str) -> CallToolResult:
         """App-only tool: delete a saved custom style profile from disk."""
         safe, name_err = validate_style_name(name, allow_builtin=False)
         if name_err is not None or safe is None:
             logger.warning("app_delete_style rejected name %r: %s", name, name_err)
             return _error_result(name_err or "Invalid style name")
         try:
-            store.delete_style(safe)
+            await asyncio.to_thread(store.delete_style, safe)
         except OSError as exc:
             logger.warning("app_delete_style failed for '%s': %s", safe, exc)
             return _error_result(f"Failed to delete style '{safe}': {exc}")
+        custom_styles = await asyncio.to_thread(store.list_custom_styles)
         return CallToolResult(
             content=[TextContent(type="text", text=f"Deleted style '{safe}'")],
             structuredContent={
                 "ok": True,
                 "deleted": safe,
-                "customStyles": store.list_custom_styles(),
+                "customStyles": custom_styles,
             },
         )
 
     @server.tool(name="app_apply_style", meta=APP_ONLY_META)
-    def app_apply_style(
+    async def app_apply_style(
         name: str, dimensions: dict[str, Any], project_dir: str = ""
     ) -> CallToolResult:
         """App-only tool: apply a 13-dimension style profile immediately as the global active style and (when project_dir is provided) patch src/data/storyboard.json directly."""
@@ -236,7 +239,9 @@ def create_mcp_server(store: StyleStore | None = None) -> FastMCP:
             logger.warning("app_apply_style rejected dimensions: %s", dims_err)
             return _error_result(dims_err or "Invalid dimensions")
         try:
-            result, apply_err = store.apply_style(safe, cleaned_dims, project_dir=project_dir)
+            result, apply_err = await asyncio.to_thread(
+                store.apply_style, safe, cleaned_dims, project_dir=project_dir
+            )
         except OSError as exc:
             logger.warning("app_apply_style failed for '%s': %s", safe, exc)
             return _error_result(f"Failed to apply style '{safe}': {exc}")

@@ -209,6 +209,24 @@ describe('latexMathML', () => {
       `Expected full nested bracket index inside <mroot>, got: ${out}`,
     );
   });
+
+  it('[R-14] guards null/undefined/non-string input and prevents MAX_DEPTH bypass without braces', () => {
+    const nullOut = latexMathML.latexToMathML(null);
+    assert.ok(nullOut.startsWith('<math ') && nullOut.endsWith('</math>'));
+    const undefOut = latexMathML.latexToMathML(undefined);
+    assert.ok(undefOut.startsWith('<math ') && undefOut.endsWith('</math>'));
+
+    const deepSqrt = '\\sqrt'.repeat(80) + 'x';
+    const outSqrt = latexMathML.latexToMathML(deepSqrt);
+    assert.ok(outSqrt.startsWith('<math '));
+    assert.ok(outSqrt.includes('<mtext>'), `Expected <mtext> fallback for brace-less deep \\sqrt, got: ${outSqrt}`);
+    assert.ok(outSqrt.includes('x'));
+
+    const deepFrac = '\\frac'.repeat(60) + 'a'.repeat(61);
+    const outFrac = latexMathML.latexToMathML(deepFrac);
+    assert.ok(outFrac.startsWith('<math '));
+    assert.ok(outFrac.includes('<mtext>'), `Expected <mtext> fallback for brace-less deep \\frac, got: ${outFrac}`);
+  });
 });
 
 describe('geometry', () => {
@@ -246,6 +264,11 @@ describe('geometry', () => {
     assert.equal(geometry.getActiveBeatIndex(38, [10, 40, 80]), 1);
     assert.equal(geometry.getActiveBeatIndex(78, [10, 40, 80]), 2);
     assert.equal(geometry.getActiveBeatIndex(999, [10, 40, 80]), 2);
+  });
+
+  it('[R-16] guards non-array beatFrames in getActiveBeatIndex', () => {
+    assert.equal(geometry.getActiveBeatIndex(15, undefined), 0);
+    assert.equal(geometry.getActiveBeatIndex(15, null), 0);
   });
 });
 
@@ -310,6 +333,23 @@ describe('computeChartScale', () => {
     const huge = chartScale.computeChartScale([1e7, 2.5e7]);
     assert.equal(huge.yMin, 0);
     assert.ok(huge.yMax >= 2.5e7 && Number.isFinite(huge.yMax));
+  });
+
+  it('[R-24] handles tiny magnitudes (< 1e-8) without rounding yMax to 0 and handles Infinity overflow', () => {
+    const tiny = chartScale.computeChartScale([1e-12, 5e-12]);
+    assert.equal(tiny.yMin, 0);
+    assert.ok(Number.isFinite(tiny.yMax) && tiny.yMax >= 5e-12, `Expected finite yMax >= 5e-12, got ${tiny.yMax}`);
+    assert.ok(tiny.ticks.every((t) => Number.isFinite(t)));
+
+    const ultra = chartScale.computeChartScale([1e308, 1.7e308]);
+    assert.equal(ultra.yMin, 0);
+    assert.ok(Number.isFinite(ultra.yMax) && ultra.yMax >= 1.7e308, `Expected finite yMax >= 1.7e308, got ${ultra.yMax}`);
+    assert.ok(ultra.ticks.every((t) => Number.isFinite(t)));
+
+    const bipolarExtreme = chartScale.computeChartScale([-1e308, 1e308]);
+    assert.ok(Number.isFinite(bipolarExtreme.yMin) && bipolarExtreme.yMin <= -1e308);
+    assert.ok(Number.isFinite(bipolarExtreme.yMax) && bipolarExtreme.yMax >= 1e308);
+    assert.ok(bipolarExtreme.ticks.every((t) => Number.isFinite(t)));
   });
 });
 
@@ -527,6 +567,22 @@ describe('continuity (camera motion & shot transitions)', () => {
     assert.ok(Math.abs(f18.translateY - 20) < 1e-4);
     assert.deepEqual(f60, f18);
     assert.deepEqual(fEnd, f18);
+  });
+
+  it('[R-24] guards NaN/Infinity camera parameters in computeCameraTransform', () => {
+    const res = continuity.computeCameraTransform(NaN, 120, {
+      fromScale: NaN,
+      toScale: Infinity,
+      fromX: NaN,
+      toX: -Infinity,
+      fromY: NaN,
+      toY: NaN,
+    });
+    assert.equal(res.scale, 1);
+    assert.equal(res.translateX, 0);
+    assert.equal(res.translateY, 0);
+    assert.equal(res.transform, 'none');
+    assert.ok(!res.transform.includes('NaN'));
   });
 });
 

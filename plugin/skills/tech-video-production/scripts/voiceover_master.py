@@ -389,20 +389,27 @@ def _read_http_response_bounded(
     resp: Any,
     max_bytes: int | None = None,
     chunk_size: int = 65536,
+    deadline: float | None = None,
 ) -> bytes:
-    """Read an HTTP response stream in chunks while enforcing a hard byte ceiling."""
+    """Read an HTTP response stream in chunks while enforcing a hard byte ceiling and total deadline."""
     limit = MAX_TTS_RESPONSE_BYTES if max_bytes is None else max_bytes
     chunks: list[bytes] = []
     total = 0
     while True:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("TTS HTTP response exceeded total timeout deadline")
         try:
             chunk = resp.read(chunk_size)
         except TypeError:
             # Compatibility fallback for minimal test doubles implementing read() with no args
             data = resp.read()
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("TTS HTTP response exceeded total timeout deadline")
             if len(data) > limit:
                 raise RuntimeError(f"TTS HTTP response exceeded maximum allowed size ({limit} bytes)")
             return data
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("TTS HTTP response exceeded total timeout deadline")
         if not chunk:
             break
         total += len(chunk)
@@ -412,12 +419,23 @@ def _read_http_response_bounded(
     return b"".join(chunks)
 
 
-def _validate_http_api_base(api_base: str) -> str:
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _validate_http_api_base(api_base: str, *, has_api_key: bool = False) -> str:
     parsed = urllib.parse.urlparse(api_base)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(
             f"Invalid TTS api_base {api_base!r}: scheme must be http or https with a non-empty host"
         )
+    if has_api_key and scheme == "http":
+        host = (parsed.hostname or "").lower()
+        if host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Refusing to send Authorization Bearer API key over cleartext http:// to non-loopback host {host!r} "
+                f"(api_base={api_base!r}). Use https:// or a loopback host (localhost, 127.0.0.1, ::1)."
+            )
     return api_base
 
 
@@ -442,8 +460,12 @@ class OpenAICompatibleTTSProvider(TTSProvider):
         timeout: float = 60.0,
     ) -> None:
         raw_base = (api_base or os.environ.get("TTS_API_BASE") or "https://api.openai.com/v1").rstrip("/")
-        self.api_base = _validate_http_api_base(raw_base)
-        self.api_key = api_key or os.environ.get("TTS_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+        self.api_key = (
+            api_key
+            if api_key is not None
+            else (os.environ.get("TTS_API_KEY") or os.environ.get("OPENAI_API_KEY") or "")
+        )
+        self.api_base = _validate_http_api_base(raw_base, has_api_key=bool(self.api_key))
         self.model = model or os.environ.get("TTS_MODEL") or "tts-1"
         self.timeout = float(timeout)
 
@@ -454,8 +476,8 @@ class OpenAICompatibleTTSProvider(TTSProvider):
             return 1.0
         return max(0.5, min(2.0, 1.0 + float(m.group(1)) / 100.0))
 
-    def _call_sync(self, text: str, voice: str, rate: str, out_path: Path) -> None:
-        api_base = _validate_http_api_base(self.api_base)
+    def _call_sync(self, text: str, voice: str, rate: str) -> bytes:
+        api_base = _validate_http_api_base(self.api_base, has_api_key=bool(self.api_key))
         url = f"{api_base}/audio/speech" if not api_base.endswith("/audio/speech") else api_base
         payload = json.dumps({
             "model": self.model,
@@ -468,14 +490,16 @@ class OpenAICompatibleTTSProvider(TTSProvider):
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        deadline = time.monotonic() + self.timeout
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            atomic_write_bytes(out_path, _read_http_response_bounded(resp))
+            return _read_http_response_bounded(resp, deadline=deadline)
 
     async def synthesize_to_file(self, text: str, voice: str, rate: str, out_path: Path) -> None:
-        await asyncio.wait_for(
-            asyncio.to_thread(self._call_sync, text, voice, rate, out_path),
+        data = await asyncio.wait_for(
+            asyncio.to_thread(self._call_sync, text, voice, rate),
             timeout=self.timeout,
         )
+        atomic_write_bytes(out_path, data)
 
 
 def _xml_attr_escape(value: str) -> str:
@@ -502,7 +526,7 @@ class AzureSpeechTTSProvider(TTSProvider):
         self.allow_ssml = allow_ssml
         self.timeout = float(timeout)
 
-    def _call_sync(self, text: str, voice: str, rate: str, out_path: Path) -> None:
+    def _call_sync(self, text: str, voice: str, rate: str) -> bytes:
         if not self.key:
             raise RuntimeError("AZURE_SPEECH_KEY environment variable is required for --tts-provider azure")
         region = _validate_azure_region(self.region)
@@ -524,14 +548,16 @@ class AzureSpeechTTSProvider(TTSProvider):
             "User-Agent": "tech-video-studio",
         }
         req = urllib.request.Request(url, data=ssml, headers=headers, method="POST")
+        deadline = time.monotonic() + self.timeout
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            atomic_write_bytes(out_path, _read_http_response_bounded(resp))
+            return _read_http_response_bounded(resp, deadline=deadline)
 
     async def synthesize_to_file(self, text: str, voice: str, rate: str, out_path: Path) -> None:
-        await asyncio.wait_for(
-            asyncio.to_thread(self._call_sync, text, voice, rate, out_path),
+        data = await asyncio.wait_for(
+            asyncio.to_thread(self._call_sync, text, voice, rate),
             timeout=self.timeout,
         )
+        atomic_write_bytes(out_path, data)
 
 
 def _is_non_retryable_tts_error(exc: BaseException) -> bool:
@@ -581,6 +607,7 @@ async def ensure_raw_tts_with_pcm(
         if meta_path.read_text("utf-8").strip() == signature:
             return False, None
 
+    retries = max(1, int(retries))
     endpoint_desc = prov.describe(voice, rate, min_interval_sec)
     out_raw.parent.mkdir(parents=True, exist_ok=True)
     async with sem:
@@ -626,12 +653,6 @@ async def ensure_raw_tts_with_pcm(
                     raise
                 msg = str(exc)
                 is_rate_limit = "429" in msg or "Too Many Requests" in msg or "throttl" in msg.lower()
-                wait_sec = (2 ** attempt) + random.uniform(0.1, 0.8)
-                print(
-                    f"[tech-video-production] {'Rate limit (429)' if is_rate_limit else 'Transient TTS error'} "
-                    f"on {out_raw.name}: {msg} — retrying in {wait_sec:.2f}s (attempt {attempt + 1}/{retries})...",
-                    file=sys.stderr,
-                )
                 if attempt == retries - 1:
                     if is_rate_limit:
                         raise RateLimitError(
@@ -640,7 +661,16 @@ async def ensure_raw_tts_with_pcm(
                     raise RuntimeError(
                         f"TTS synthesis failed from {endpoint_desc} for {tts_text!r} after {retries} attempts: {msg}"
                     ) from exc
+                wait_sec = min(30.0, float(2 ** attempt)) + random.uniform(0.1, 0.8)
+                print(
+                    f"[tech-video-production] {'Rate limit (429)' if is_rate_limit else 'Transient TTS error'} "
+                    f"on {out_raw.name}: {msg} — retrying in {wait_sec:.2f}s (attempt {attempt + 1}/{retries})...",
+                    file=sys.stderr,
+                )
                 await asyncio.sleep(wait_sec)
+            except BaseException:
+                tmp_raw.unlink(missing_ok=True)
+                raise
     return False, None
 
 
@@ -892,6 +922,8 @@ def _k_weighting_sos(sr: int = SR) -> np.ndarray:
 
 def measure_integrated_lufs(samples: np.ndarray, sr: int = SR, *, chunk_sec: int = 60) -> float:
     """Pure NumPy/SciPy EBU R128 / ITU-R BS.1770-4 gated integrated loudness in LUFS (streaming chunked)."""
+    if samples.size == 0:
+        return -70.0
     if samples.size < int(0.4 * sr):
         ms = float(np.mean(samples.astype(np.float64) ** 2))
         return round(-0.691 + 10.0 * math.log10(max(ms, 1e-12)), 2)
@@ -957,13 +989,19 @@ def normalize_master_lufs(
     target_lufs: float = -14.0,
     peak_ceiling_db: float = -1.0,
     sr: int = SR,
+    in_place: bool = False,
 ) -> tuple[np.ndarray, float, float]:
     """Normalizes master audio to EBU R128 target LUFS with zero-overshoot lookahead peak limiting."""
     before_lufs = measure_integrated_lufs(samples, sr)
     if before_lufs <= -69.0:
         return samples, before_lufs, before_lufs
     gain_db = max(-12.0, min(12.0, target_lufs - before_lufs))
-    out = (samples * np.float32(10.0 ** (gain_db / 20.0))).astype(np.float32, copy=False)
+    gain = np.float32(10.0 ** (gain_db / 20.0))
+    if in_place and samples.dtype == np.float32 and samples.flags.writeable:
+        samples *= gain
+        out = samples
+    else:
+        out = (samples * gain).astype(np.float32, copy=False)
     out = _apply_lookahead_limiter(out, peak_ceiling_db=peak_ceiling_db, sr=sr)
     after_lufs = measure_integrated_lufs(out, sr)
     return out, before_lufs, after_lufs
@@ -1081,6 +1119,7 @@ def mix_master_with_bgm_and_sfx(
     target_lufs: float | None = -14.0,
     peak_ceiling_db: float = -1.0,
     sr: int = SR,
+    in_place: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """In-process pure NumPy/SciPy broadcast mix:
       - Sidechain-ducked BGM (fast ~80ms attack under voice, smooth ~450ms release during pauses + intro/outro fades)
@@ -1089,7 +1128,10 @@ def mix_master_with_bgm_and_sfx(
     Zero ffmpeg required.
     """
     t0 = time.perf_counter()
-    mix = voice.astype(np.float32, copy=True)
+    if in_place and voice.dtype == np.float32 and voice.flags.writeable:
+        mix = voice
+    else:
+        mix = voice.astype(np.float32, copy=True)
     n = mix.size
     info: dict[str, Any] = {"bgmMixed": False, "sfxCount": 0}
 
@@ -1167,7 +1209,7 @@ def mix_master_with_bgm_and_sfx(
 
     if target_lufs is not None and target_lufs < 0.0 and n > 0:
         mix, before_lufs, after_lufs = normalize_master_lufs(
-            mix, target_lufs=target_lufs, peak_ceiling_db=peak_ceiling_db, sr=sr
+            mix, target_lufs=target_lufs, peak_ceiling_db=peak_ceiling_db, sr=sr, in_place=True
         )
         info["lufsBefore"] = before_lufs
         info["lufsAfter"] = after_lufs
@@ -1383,6 +1425,7 @@ def assemble_master_wav(
         chapter_sfx=chapter_sfx,
         target_lufs=target_lufs,
         sr=sr_ref,
+        in_place=True,
     )
 
     write_pcm16_wav(out_master_wav, master, sr=sr_ref)
@@ -2088,7 +2131,11 @@ def main() -> None:
             print(f"Unknown subcommand: {args.command}", file=sys.stderr)
             sys.exit(1)
     except Exception as exc:
-        print(f"[tech-video-production] ERROR: {exc}", file=sys.stderr)
+        print(f"[tech-video-production] ERROR ({type(exc).__name__}): {exc}", file=sys.stderr)
+        if os.environ.get("DEBUG") == "1":
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
         sys.exit(1)
 
 

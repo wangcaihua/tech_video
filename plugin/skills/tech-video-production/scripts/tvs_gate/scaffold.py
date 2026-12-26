@@ -26,27 +26,35 @@ def cmd_state(args: argparse.Namespace) -> None:
         "stage3_visual", "checkpoint3_lookdev_approval",
         "stage4_render", "checkpoint4_final_signoff",
     ]
-    if state_path.is_file():
-        state = json.loads(state_path.read_text("utf-8"))
-    else:
-        state = {
-            "schemaVersion": "1.0",
-            "project": args.project or state_path.parent.parent.name,
-            "mode": args.mode,
-            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "steps": {k: {"status": "PENDING", "note": "", "updatedAt": None} for k in default_keys},
-        }
-    if args.step:
-        if args.step not in state["steps"]:
-            raise ValueError(f"Unknown state step '{args.step}'. Allowed: {default_keys}")
-        state["steps"][args.step] = {
-            "status": args.status,
-            "note": args.note or "",
-            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        }
-        state["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    write_report(state, state_path)
-    summary = ", ".join(f"{k}={v['status']}" for k, v in state["steps"].items())
+    with pc.file_lock(state_path.with_suffix(".lock")):
+        if state_path.is_file():
+            state = json.loads(state_path.read_text("utf-8"))
+            if not isinstance(state, dict) or not isinstance(state.get("steps"), dict):
+                raise ValueError(
+                    f"Malformed pipeline state file '{state_path}': expected JSON object with a 'steps' object"
+                )
+        else:
+            state = {
+                "schemaVersion": "1.0",
+                "project": args.project or state_path.parent.parent.name,
+                "mode": args.mode,
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "steps": {k: {"status": "PENDING", "note": "", "updatedAt": None} for k in default_keys},
+            }
+        if args.step:
+            if args.step not in state["steps"]:
+                raise ValueError(f"Unknown state step '{args.step}'. Allowed: {default_keys}")
+            state["steps"][args.step] = {
+                "status": args.status,
+                "note": args.note or "",
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            state["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        write_report(state, state_path)
+    summary = ", ".join(
+        f"{k}={v.get('status') if isinstance(v, dict) else v}"
+        for k, v in state["steps"].items()
+    )
     print(f"[stage_gate:state] {summary}")
 
 
@@ -135,17 +143,30 @@ def cmd_doctor(args: argparse.Namespace, *, skill_root: Path | None = None) -> N
     s_root = skill_root if skill_root is not None else SKILL_ROOT
 
     def _find_any(name: str) -> str | None:
-        if proj and name not in {"ffmpeg", "ffprobe"} and (proj / "node_modules" / ".bin" / name).is_file():
-            return str(proj / "node_modules" / ".bin" / name)
-        for cand in (shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"):
-            if cand and Path(cand).is_file():
-                return cand
+        is_win = sys.platform == "win32"
+        names = (f"{name}.exe", f"{name}.cmd", f"{name}.bat", name) if is_win else (name,)
+        if proj and name not in {"ffmpeg", "ffprobe"}:
+            for bname in names:
+                cand_local = proj / "node_modules" / ".bin" / bname
+                if cand_local.is_file():
+                    return str(cand_local)
+        for bname in names:
+            hit = shutil.which(bname)
+            if hit and Path(hit).is_file():
+                return hit
+        if not is_win:
+            for d in ("/opt/homebrew/bin", "/usr/local/bin"):
+                cand_sys = Path(d) / name
+                if cand_sys.is_file():
+                    return str(cand_sys)
         if proj and name in {"ffmpeg", "ffprobe"}:
             comp = proj / "node_modules" / "@remotion"
             if comp.is_dir():
+                comp_names = (f"{name}.exe", name) if is_win else (name,)
                 for sub in sorted(comp.glob("compositor-*")):
-                    if (sub / name).is_file():
-                        return str(sub / name)
+                    for cname in comp_names:
+                        if (sub / cname).is_file():
+                            return str(sub / cname)
         return None
 
     checks = {

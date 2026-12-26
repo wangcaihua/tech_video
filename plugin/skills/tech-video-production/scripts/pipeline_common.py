@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Iterator
@@ -34,6 +35,17 @@ except ImportError:  # pragma: no cover - POSIX
 SHOT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 DEFAULT_COMMON_BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+
+_LOCK_CONTENTION_ERRNOS = frozenset(
+    e
+    for e in (
+        errno.EACCES,
+        errno.EAGAIN,
+        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+        getattr(errno, "EDEADLK", errno.EAGAIN),
+    )
+    if e is not None
+)
 
 
 def validate_shot_id(raw_id: Any) -> str:
@@ -136,11 +148,7 @@ def file_lock(lock_path: Path, timeout_sec: float | None = 30.0) -> Iterator[Tex
                         msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as exc:
-                    if fcntl is not None and not isinstance(exc, BlockingIOError) and exc.errno not in (
-                        errno.EACCES,
-                        errno.EAGAIN,
-                        errno.EWOULDBLOCK,
-                    ):
+                    if not isinstance(exc, BlockingIOError) and exc.errno not in _LOCK_CONTENTION_ERRNOS:
                         raise
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -159,37 +167,84 @@ def file_lock(lock_path: Path, timeout_sec: float | None = 30.0) -> Iterator[Tex
                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def build_tool_env(
+    project_dir: Path | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a cross-platform subprocess environment with normalized PATH."""
+    env = dict(os.environ if base_env is None else base_env)
+    parts: list[str] = []
+    if project_dir is not None:
+        proj = Path(project_dir)
+        parts.append(str(proj / "node_modules" / ".bin"))
+        parts.append(str(proj / "bin"))
+    existing_path = env.get("PATH", "")
+    if existing_path:
+        parts.extend(p for p in existing_path.split(os.pathsep) if p)
+    if sys.platform == "darwin":
+        parts.append("/opt/homebrew/bin")
+    if sys.platform != "win32":
+        parts.append("/usr/local/bin")
+    env["PATH"] = os.pathsep.join(dict.fromkeys(parts))
+    return env
+
+
+def _is_executable(path: Path, *, is_win: bool) -> bool:
+    if not path.is_file():
+        return False
+    return True if is_win else os.access(path, os.X_OK)
+
+
+def _candidate_bin_names(name: str, *, is_win: bool) -> list[str]:
+    if not is_win:
+        return [name]
+    if Path(name).suffix.lower() in (".exe", ".cmd", ".bat"):
+        return [name]
+    return [f"{name}.exe", f"{name}.cmd", f"{name}.bat", name]
+
+
 def find_bin(name: str, extra_dirs: list[str] | None = None, *, project_dir: Path | None = None) -> str:
     """Locate an executable across extra dirs, PATH, common dirs, and Remotion compositor packages."""
+    is_win = sys.platform == "win32"
+    bin_names = _candidate_bin_names(name, is_win=is_win)
+
     candidates: list[str] = []
     if extra_dirs:
         candidates.extend(extra_dirs)
+    if project_dir is not None:
+        candidates.append(str(Path(project_dir) / "node_modules" / ".bin"))
     env_path = os.environ.get("PATH", "")
     if env_path:
         candidates.extend(env_path.split(os.pathsep))
-    candidates.extend(DEFAULT_COMMON_BIN_DIRS)
+    if not is_win:
+        candidates.extend(DEFAULT_COMMON_BIN_DIRS)
 
     for d in candidates:
         if not d:
             continue
-        p = Path(d) / name
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
+        for bname in bin_names:
+            p = Path(d) / bname
+            if _is_executable(p, is_win=is_win):
+                return str(p)
 
     hit = shutil.which(name)
     if hit:
         return hit
 
-    if name in ("ffmpeg", "ffprobe"):
+    base_lower = name.lower()
+    if base_lower in ("ffmpeg", "ffprobe", "ffmpeg.exe", "ffprobe.exe"):
+        stem = base_lower.removesuffix(".exe")
+        comp_names = [f"{stem}.exe", stem] if is_win else [stem]
         search_roots: list[Path] = []
-        if project_dir:
-            search_roots.append(project_dir)
+        if project_dir is not None:
+            search_roots.append(Path(project_dir))
         search_roots.append(Path.cwd())
         for root in search_roots:
             comp_glob = root / "node_modules" / "@remotion"
             if comp_glob.is_dir():
                 for comp in comp_glob.glob("compositor-*"):
-                    p = comp / name
-                    if p.is_file() and os.access(p, os.X_OK):
-                        return str(p)
+                    for cname in comp_names:
+                        p = comp / cname
+                        if _is_executable(p, is_win=is_win):
+                            return str(p)
     raise FileNotFoundError(f"Required executable '{name}' not found in PATH or extra_dirs.")

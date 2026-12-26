@@ -347,6 +347,7 @@ function loadAppContext({
   normalizeDimensions: typeof normalizeDimensions === 'function' ? normalizeDimensions : undefined,
   withTimeout: typeof withTimeout === 'function' ? withTimeout : undefined,
   validateStyleNameClient: typeof validateStyleNameClient === 'function' ? validateStyleNameClient : undefined,
+  shellQuote: typeof shellQuote === 'function' ? shellQuote : undefined,
   localApiHeaders: typeof localApiHeaders === 'function' ? localApiHeaders : undefined,
   SCENE_RENDERERS: typeof SCENE_RENDERERS !== 'undefined' ? SCENE_RENDERERS : undefined,
   MAX_HISTORY: typeof MAX_HISTORY !== 'undefined' ? MAX_HISTORY : undefined,
@@ -1264,4 +1265,103 @@ test('R-40 & R-41: Fake DOM querySelectorAll and renderExportPanel (.main-tab & 
   assert.ok(cliTabBtn.className.includes('bg-[var(--primary)]'));
   assert.ok(!profileTabBtn.className.includes('bg-[var(--primary)]'));
   assert.match(getEl('exportPre').textContent, new RegExp(`--style-profile ${api.state.profileName}`));
+});
+
+test('R-27: applyHydration validates activeStyle.name and renderExportPanel shell-quotes profileName', () => {
+  const { api, getEl } = loadAppContext();
+  assert.equal(typeof api.shellQuote, 'function', 'shellQuote helper must exist');
+
+  // shellQuote leaves safe identifiers unquoted and POSIX single-quotes metacharacters
+  assert.equal(api.shellQuote('economist-paper'), 'economist-paper');
+  assert.equal(api.shellQuote(''), "''");
+  assert.equal(api.shellQuote("bad; rm -rf /"), "'bad; rm -rf /'");
+  assert.equal(api.shellQuote("a'b"), "'a'\\''b'");
+
+  // applyHydration rejects invalid / reserved activeStyle.name and falls back safely
+  api.applyHydration({
+    activeStyle: { name: 'active_style', dimensions: api.PRESETS[0].dimensions },
+  });
+  assert.equal(api.state.profileName, 'active-style');
+
+  api.applyHydration({
+    activeStyle: { name: '!!!', dimensions: api.PRESETS[0].dimensions },
+  });
+  assert.equal(api.state.profileName, 'active-style');
+
+  // applyHydration still allows built-in preset names
+  api.applyHydration({
+    activeStyle: { name: '3b1b-theater', dimensions: api.PRESETS[0].dimensions },
+  });
+  assert.equal(api.state.profileName, '3b1b-theater');
+  assert.equal(api.state.isCustom, false);
+
+  // CLI export command shell-quotes unsafe profileName
+  api.state.activeTab = 'export';
+  api.state.exportTab = 'cli';
+  api.state.profileName = '$(whoami); id';
+  api.renderExportPanel();
+  assert.ok(
+    getEl('exportPre').textContent.includes("--style-profile '$(whoami); id'"),
+    `Expected shell-quoted profileName in CLI export, got: ${getEl('exportPre').textContent}`
+  );
+});
+
+test('R-28: HTTP error JSON parsing, execCommand try/catch, and disabled buttons during inFlight', async () => {
+  // 1. HTTP persistCustomStyle & deleteCustomStyle parse JSON error body
+  const { api: apiHttp } = loadAppContext({
+    fetchMock: async (url, opts = {}) => {
+      if (url === '/api/styles' && opts.method === 'POST') {
+        return { ok: false, status: 400, json: async () => ({ error: 'Invalid style name: reserved' }) };
+      }
+      if (url.startsWith('/api/styles/') && opts.method === 'DELETE') {
+        return { ok: false, status: 403, json: async () => ({ error: 'CSRF token mismatch' }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  apiHttp.hasLocalApi = true;
+
+  await assert.rejects(
+    () => apiHttp.persistCustomStyle({ name: 'bad', dimensions: apiHttp.PRESETS[0].dimensions }),
+    /Invalid style name: reserved/
+  );
+  await assert.rejects(
+    () => apiHttp.deleteCustomStyle('bad'),
+    /CSRF token mismatch/
+  );
+
+  // 2. execCommand('copy') throwing is caught and textarea is removed
+  const ctxCopy = loadAppContext({
+    clipboardWriteMock: async () => { throw new Error('denied'); },
+    execCommandMock: () => { throw new Error('execCommand unsupported'); },
+  });
+  await ctxCopy.api.initStoragePromise;
+  ctxCopy.api.state.activeTab = 'export';
+  ctxCopy.api.renderExportPanel();
+  await ctxCopy.getEl('btnCopyExport').dispatchEvent('click');
+  const ta = ctxCopy.createdElements.find((el) => el.tagName === 'TEXTAREA');
+  assert.ok(ta && ta._removed === 1, 'Temporary textarea must be removed even if execCommand throws');
+  assert.equal(ctxCopy.getEl('btnCopyExport').textContent, '复制失败');
+
+  // 3. Primary action buttons are disabled while inFlight is true and re-enabled in finally
+  let releaseApply;
+  const slowMcp = {
+    callServerTool: () => new Promise((resolve) => {
+      releaseApply = () => resolve({ isError: false, structuredContent: { ok: true } });
+    }),
+  };
+  const { api: apiBtn, getEl: getBtnEl } = loadAppContext({ mcpAppMock: slowMcp });
+  await apiBtn.initStoragePromise;
+  apiBtn.mcpApp = slowMcp;
+
+  const p = apiBtn.applyCurrentStyle(false);
+  assert.equal(getBtnEl('btnApplyNow').disabled, true, 'btnApplyNow must be disabled while inFlight');
+  assert.equal(getBtnEl('btnHeaderApply').disabled, true, 'btnHeaderApply must be disabled while inFlight');
+  assert.equal(getBtnEl('btnPrimaryAction').disabled, true, 'btnPrimaryAction must be disabled while inFlight');
+
+  releaseApply();
+  await p;
+  assert.equal(getBtnEl('btnApplyNow').disabled, false, 'btnApplyNow must be re-enabled after completion');
+  assert.equal(getBtnEl('btnHeaderApply').disabled, false, 'btnHeaderApply must be re-enabled after completion');
+  assert.equal(getBtnEl('btnPrimaryAction').disabled, false, 'btnPrimaryAction must be re-enabled after completion');
 });

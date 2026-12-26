@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -66,7 +65,11 @@ def _check_remotion_project_config(
         warnings.append({"scope": "src/Root.tsx", "issue": "missing_shot_renderer", "detail": "Composition 'ShotRenderer' not found (required for concurrent mode)"})
 
 
-def _check_offline_assets(proj: Path, errors: list[dict[str, str]]) -> None:
+def _check_offline_assets(
+    proj: Path,
+    errors: list[dict[str, str]],
+    warnings: list[dict[str, str]] | None = None,
+) -> None:
     """Reject runtime external CDN font/stylesheet URLs and remote KaTeX dependencies in src/."""
     src_dir = proj / "src"
     if not src_dir.is_dir():
@@ -75,11 +78,17 @@ def _check_offline_assets(proj: Path, errors: list[dict[str, str]]) -> None:
         for fpath in sorted(src_dir.rglob(ext)):
             if not fpath.is_file():
                 continue
+            rel = str(fpath.relative_to(proj))
             try:
                 content = _strip_js_comments(fpath.read_text("utf-8"))
-            except OSError:
+            except (UnicodeDecodeError, OSError) as exc:
+                if warnings is not None:
+                    warnings.append({
+                        "scope": rel,
+                        "issue": "unreadable_source_file",
+                        "detail": f"Skipped offline asset scan ({type(exc).__name__}): {exc}",
+                    })
                 continue
-            rel = str(fpath.relative_to(proj))
             for pat, desc in _OFFLINE_VIOLATION_PATTERNS:
                 m = pat.search(content)
                 if m:
@@ -127,17 +136,33 @@ def _check_custom_shot_registry(
     return storyboard_data
 
 
+def _resolve_local_bin(base_dir: Path, name: str) -> Path | None:
+    names = (f"{name}.cmd", f"{name}.exe", name) if sys.platform == "win32" else (name,)
+    for cand_name in names:
+        cand = base_dir / cand_name
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _run_tsc_typecheck(
     proj: Path,
     env: dict[str, str],
     errors: list[dict[str, str]],
 ) -> list[str] | None:
     """Run `tsc --noEmit` and return discovered remotion CLI command."""
-    local_tsc = proj / "node_modules" / ".bin" / "tsc"
-    local_remotion = proj / "node_modules" / ".bin" / "remotion"
-    npx_bin = str(proj / "bin" / "npx") if (proj / "bin" / "npx").is_file() else shutil.which("npx")
-    tsc_cmd = [str(local_tsc), "--noEmit"] if local_tsc.is_file() else ([npx_bin, "tsc", "--noEmit"] if npx_bin else None)
-    remotion_cmd = [str(local_remotion)] if local_remotion.is_file() else ([npx_bin, "remotion"] if npx_bin else None)
+    bin_dir = proj / "node_modules" / ".bin"
+    local_tsc = _resolve_local_bin(bin_dir, "tsc")
+    local_remotion = _resolve_local_bin(bin_dir, "remotion")
+    local_npx = _resolve_local_bin(proj / "bin", "npx")
+    if local_npx is not None:
+        npx_bin: str | None = str(local_npx)
+    elif sys.platform == "win32":
+        npx_bin = shutil.which("npx.cmd") or shutil.which("npx.exe") or shutil.which("npx")
+    else:
+        npx_bin = shutil.which("npx")
+    tsc_cmd = [str(local_tsc), "--noEmit"] if local_tsc is not None else ([npx_bin, "tsc", "--noEmit"] if npx_bin else None)
+    remotion_cmd = [str(local_remotion)] if local_remotion is not None else ([npx_bin, "remotion"] if npx_bin else None)
 
     if not tsc_cmd:
         errors.append({"scope": "env", "issue": "tsc_not_found", "detail": "Neither node_modules/.bin/tsc nor npx found"})
@@ -420,11 +445,10 @@ def cmd_visual(
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
 
-    env = os.environ.copy()
-    env["PATH"] = f"{proj / 'bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    env = pc.build_tool_env(proj)
 
     _check_remotion_project_config(proj, errors, warnings)
-    _check_offline_assets(proj, errors)
+    _check_offline_assets(proj, errors, warnings)
     storyboard_data = _check_custom_shot_registry(proj, args.storyboard, errors)
     remotion_cmd = _run_tsc_typecheck(proj, env, errors)
 

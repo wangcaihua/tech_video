@@ -251,10 +251,16 @@ export const CodeWalkthroughTemplate: React.FC<TemplateComponentProps> = ({shot,
     activeRange = ranges[Math.min(beat, Math.max(0, ranges.length - 1))];
   }
 
+  const range = activeRange;
+  const validRange: [number, number] | undefined =
+    Array.isArray(range) && range.length >= 2 && Number.isFinite(range[0]) && Number.isFinite(range[1])
+      ? [Math.min(range[0], range[1]), Math.max(range[0], range[1])]
+      : undefined;
+
   const maxVisibleLines = 14;
   let windowStart = 0;
-  if (lines.length > maxVisibleLines && activeRange) {
-    const center = Math.floor((activeRange[0] + activeRange[1]) / 2) - 1;
+  if (lines.length > maxVisibleLines && validRange) {
+    const center = Math.floor((validRange[0] + validRange[1]) / 2) - 1;
     windowStart = Math.max(0, Math.min(lines.length - maxVisibleLines, center - Math.floor(maxVisibleLines / 2)));
   }
   const visibleCount = Math.min(maxVisibleLines, Math.max(0, lines.length - windowStart));
@@ -294,7 +300,7 @@ export const CodeWalkthroughTemplate: React.FC<TemplateComponentProps> = ({shot,
         <div style={{padding: '18px 26px', fontFamily: FONTS.mono, fontSize: 19, lineHeight: 1.62}}>
           {highlightedLines.slice(windowStart, windowStart + maxVisibleLines).map((highlighted, i) => {
             const lineNo = windowStart + i + 1;
-            const hi = !activeRange || (lineNo >= activeRange[0] && lineNo <= activeRange[1]);
+            const hi = !validRange || (lineNo >= validRange[0] && lineNo <= validRange[1]);
             return (
               <div
                 key={lineNo}
@@ -303,8 +309,8 @@ export const CodeWalkthroughTemplate: React.FC<TemplateComponentProps> = ({shot,
                   gap: 20,
                   padding: '2px 12px',
                   borderRadius: palette.decarded ? 0 : Math.min(8, palette.cardRadius),
-                  backgroundColor: hi && activeRange ? `${accent}28` : 'transparent',
-                  borderLeft: hi && activeRange ? `3px solid ${accent}` : '3px solid transparent',
+                  backgroundColor: hi && validRange ? `${accent}28` : 'transparent',
+                  borderLeft: hi && validRange ? `3px solid ${accent}` : '3px solid transparent',
                   opacity: hi ? 1 : 0.62,
                   color: '#E2E8F0',
                   whiteSpace: 'pre',

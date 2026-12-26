@@ -432,4 +432,60 @@ describe('render_worker.mjs NDJSON protocol and lifecycle', () => {
     const closes = readEvents(logFile).filter((e) => e.op === 'browserClose');
     assert.equal(closes.length, 1);
   });
+
+  it('[R-08] bounds browser.close() with timeout on recycle when close hangs', async () => {
+    const { dir, logFile } = createStubProject({ hangOnClose: true });
+    const w = spawnWorker(dir, ['--recycle-every', '1'], { RENDER_WORKER_CLOSE_TIMEOUT_MS: '120' });
+    await w.nextMessage(); // ready
+
+    w.send({
+      id: 'still-1',
+      type: 'still',
+      composition: 'ShotRenderer',
+      output: path.join(dir, 'f1.png'),
+      frame: 0,
+    });
+    assert.equal((await w.nextMessage()).ok, true);
+
+    const t0 = Date.now();
+    w.send({
+      id: 'still-2',
+      type: 'still',
+      composition: 'ShotRenderer',
+      output: path.join(dir, 'f2.png'),
+      frame: 1,
+    });
+    const res2 = await w.nextMessage(2000);
+    const elapsed = Date.now() - t0;
+    assert.equal(res2.ok, true);
+    assert.ok(elapsed < 1200, `Expected recycle close timeout well under 1200ms, took ${elapsed}ms`);
+
+    w.send({ type: 'quit' });
+    await w.waitForExit(1500);
+    const opens = readEvents(logFile).filter((e) => e.op === 'openBrowser');
+    assert.equal(opens.length, 2);
+  });
+
+  it('[R-08] bounds browser.close() with timeout on job-error reset when close hangs', async () => {
+    const { dir, logFile } = createStubProject({ hangOnClose: true });
+    const w = spawnWorker(dir, [], { RENDER_WORKER_CLOSE_TIMEOUT_MS: '120' });
+    await w.nextMessage(); // ready
+
+    const t0 = Date.now();
+    w.send({
+      id: 'err-hang',
+      type: 'render',
+      composition: 'ShotRenderer',
+      output: path.join(dir, 'FAIL_DETERMINISTIC.mp4'),
+    });
+    const failRes = await w.nextMessage(2000);
+    const elapsed = Date.now() - t0;
+    assert.equal(failRes.ok, false);
+    assert.ok(elapsed < 1200, `Expected error-reset close timeout well under 1200ms, took ${elapsed}ms`);
+
+    w.send({ type: 'quit' });
+    await w.waitForExit(1500);
+    const closes = readEvents(logFile).filter((e) => e.op === 'browserClose');
+    assert.equal(closes.length, 1);
+  });
 });

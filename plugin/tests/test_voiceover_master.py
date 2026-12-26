@@ -1699,4 +1699,328 @@ def test_cmd_audit_failure_branches_and_main_cli(tmp_path: Path, monkeypatch: py
     assert (tmp_path / "cli_tl.json").is_file()
 
 
+# ---------------------------------------------------------------------------
+# [R-18] Temp file cleanup on BaseException (CancelledError / KeyboardInterrupt)
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_raw_tts_cleans_up_temp_file_on_base_exception(tmp_path: Path) -> None:
+    sem = asyncio.Semaphore(2)
+    lock_p = tmp_path / "rl.lock"
+
+    class CancelProv(vm.TTSProvider):
+        name = "cancel"
+
+        def __init__(self, exc_cls: type[BaseException]) -> None:
+            self.exc_cls = exc_cls
+
+        async def synthesize_to_file(self, text: str, voice: str, rate: str, out_path: Path) -> None:
+            out_path.write_bytes(b"partial-bytes")
+            raise self.exc_cls()
+
+    for idx, exc_cls in enumerate((asyncio.CancelledError, KeyboardInterrupt)):
+        work_dir = tmp_path / f"case_{idx}"
+        work_dir.mkdir()
+        with pytest.raises(exc_cls):
+            asyncio.run(
+                vm.ensure_raw_tts_with_pcm(
+                    sem=sem,
+                    voice="zh-CN-YunxiNeural",
+                    rate="+0%",
+                    tts_text="取消测试文本",
+                    out_raw=work_dir / "seg00_raw.mp3",
+                    meta_path=work_dir / "seg00_raw.meta",
+                    min_interval_sec=0.0,
+                    retries=2,
+                    provider=CancelProv(exc_cls),
+                    lock_path=lock_p,
+                )
+            )
+        leftovers = list(work_dir.glob("*.tmp.mp3"))
+        assert leftovers == [], f"Leaked temp files on {exc_cls.__name__}: {leftovers}"
+
+
+# ---------------------------------------------------------------------------
+# [R-19] In-place master audio mixing & LUFS normalization
+# ---------------------------------------------------------------------------
+
+
+def test_in_place_master_mixing_and_lufs_and_assemble_master_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. normalize_master_lufs: default in_place=False does not mutate input; in_place=True reuses buffer
+    sig_ro = make_sine(duration_sec=1.0, freq_hz=440.0, amp=0.15)
+    sig_orig = sig_ro.copy()
+    out_copy, _, _ = vm.normalize_master_lufs(sig_ro, target_lufs=-14.0)
+    assert out_copy is not sig_ro
+    assert np.array_equal(sig_ro, sig_orig)
+
+    sig_ip = sig_orig.copy()
+    out_ip, _, _ = vm.normalize_master_lufs(sig_ip, target_lufs=-14.0, in_place=True)
+    assert out_ip is sig_ip
+    assert np.allclose(out_ip, out_copy, atol=1e-6)
+
+    # 2. mix_master_with_bgm_and_sfx: default in_place=False preserves voice; in_place=True reuses buffer
+    voice_orig = make_speech_like(duration_sec=1.5, amp_first=0.2, amp_second=0.2)
+    voice_copy_in = voice_orig.copy()
+    mixed_copy, _ = vm.mix_master_with_bgm_and_sfx(voice_copy_in, target_lufs=-14.0)
+    assert mixed_copy is not voice_copy_in
+    assert np.array_equal(voice_copy_in, voice_orig)
+
+    voice_ip = voice_orig.copy()
+    mixed_ip, _ = vm.mix_master_with_bgm_and_sfx(voice_ip, target_lufs=-14.0, in_place=True)
+    assert mixed_ip is voice_ip
+    assert np.allclose(mixed_ip, mixed_copy, atol=1e-6)
+
+    # 3. assemble_master_wav passes in_place=True
+    captured_in_place: list[bool] = []
+    orig_mix = vm.mix_master_with_bgm_and_sfx
+
+    def spy_mix(*args: Any, **kwargs: Any) -> Any:
+        captured_in_place.append(bool(kwargs.get("in_place", False)))
+        return orig_mix(*args, **kwargs)
+
+    monkeypatch.setattr(vm, "mix_master_with_bgm_and_sfx", spy_mix)
+
+    audio_dir = tmp_path / "audio"
+    shots_dir = audio_dir / "shots"
+    shots_dir.mkdir(parents=True)
+    vm.write_pcm16_wav(shots_dir / "shot-01.wav", make_sine(duration_sec=1.0, freq_hz=440.0, amp=0.2))
+    vm.assemble_master_wav(
+        [{"id": "shot-01", "chapterId": "ch1", "startFrame": 0, "durationInFrames": 30}],
+        audio_dir,
+        tmp_path / "master.wav",
+        total_frames=30,
+        fps=30,
+        target_lufs=-14.0,
+    )
+    assert captured_in_place == [True]
+
+
+# ---------------------------------------------------------------------------
+# [R-22] Slow-trickle HTTP TTS deadline & no detached-thread temp/file write
+# ---------------------------------------------------------------------------
+
+
+def test_http_tts_slow_trickle_deadline_and_no_detached_thread_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time as _time
+
+    # 1. _read_http_response_bounded enforces total deadline across slow-trickle chunks
+    class SlowTrickleResp:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read(self, n: int = 65536) -> bytes:
+            self.calls += 1
+            _time.sleep(0.03)
+            return b"x" * 16 if self.calls < 10 else b""
+
+    deadline = _time.monotonic() + 0.05
+    with pytest.raises(TimeoutError):
+        vm._read_http_response_bounded(SlowTrickleResp(), deadline=deadline)
+
+    # 2. OpenAI & Azure providers must NOT write out_path from a detached thread after timeout
+    class DelayedResp:
+        def __init__(self, delay: float) -> None:
+            self.delay = delay
+
+        def __enter__(self) -> "DelayedResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def read(self, n: int = -1) -> bytes:
+            _time.sleep(self.delay)
+            return b"LATE_PAYLOAD" * 100
+
+    monkeypatch.setattr(vm.urllib.request, "urlopen", lambda req, timeout=60: DelayedResp(0.15))
+
+    oa_out = tmp_path / "oa_late.mp3"
+    oa = vm.OpenAICompatibleTTSProvider(api_base="https://api.example.com/v1", api_key="sk-k", timeout=0.04)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(oa.synthesize_to_file("hi", "alloy", "+0%", oa_out))
+
+    az_out = tmp_path / "az_late.mp3"
+    az = vm.AzureSpeechTTSProvider(key="k", region="eastasia", timeout=0.04)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(az.synthesize_to_file("hi", "zh-CN-YunxiNeural", "+0%", az_out))
+
+    # Wait past the detached thread's completion and verify nothing was written to disk
+    _time.sleep(0.25)
+    assert not oa_out.exists()
+    assert not az_out.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+# ---------------------------------------------------------------------------
+# [R-24] measure_integrated_lufs returns -70.0 on empty array (never NaN)
+# ---------------------------------------------------------------------------
+
+
+def test_measure_integrated_lufs_empty_array_returns_minus_70() -> None:
+    empty = np.zeros(0, dtype=np.float32)
+    val = vm.measure_integrated_lufs(empty)
+    assert val == -70.0
+    assert not np.isnan(val)
+
+
+# ---------------------------------------------------------------------------
+# [R-26] Uncapped TTS backoff & retries <= 0
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_raw_tts_retries_clamped_to_at_least_one_and_backoff_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sem = asyncio.Semaphore(2)
+    lock_p = tmp_path / "rl.lock"
+
+    # 1. retries=0 and retries=-3 must still execute at least 1 attempt
+    for bad_retries in (0, -3):
+        prov = FakeTTSProvider(duration_sec=1.5)
+        newly, pcm = asyncio.run(
+            vm.ensure_raw_tts_with_pcm(
+                sem=sem,
+                voice="zh-CN-YunxiNeural",
+                rate="+0%",
+                tts_text="这是一段重试下限测试文本",
+                out_raw=tmp_path / f"r_{bad_retries}.mp3",
+                meta_path=tmp_path / f"r_{bad_retries}.meta",
+                min_interval_sec=0.0,
+                retries=bad_retries,
+                provider=prov,
+                lock_path=lock_p,
+            )
+        )
+        assert newly is True
+        assert pcm is not None
+        assert len(prov.calls) == 1
+
+    # 2. High retry count caps wait_sec at 30.0 + uniform(0.1, 0.8)
+    slept: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        slept.append(sec)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    prov_many = FakeTTSProvider(fail_effects=[OSError("net")] * 8)
+    newly, _ = asyncio.run(
+        vm.ensure_raw_tts_with_pcm(
+            sem=sem,
+            voice="zh-CN-YunxiNeural",
+            rate="+0%",
+            tts_text="这是一段退避上限测试文本",
+            out_raw=tmp_path / "cap.mp3",
+            meta_path=tmp_path / "cap.meta",
+            min_interval_sec=0.0,
+            retries=10,
+            provider=prov_many,
+            lock_path=lock_p,
+        )
+    )
+    assert newly is True
+    assert len(slept) == 8
+    assert all(s <= 30.81 for s in slept), f"Uncapped backoff detected: {slept}"
+    # Attempts 5, 6, 7 have 2**attempt >= 32 -> capped at 30.0 + [0.1, 0.8]
+    assert all(30.1 <= s <= 30.8 for s in slept[5:])
+
+
+# ---------------------------------------------------------------------------
+# [R-27] Reject cleartext API key over non-loopback http://
+# ---------------------------------------------------------------------------
+
+
+def test_openai_tts_rejects_cleartext_api_key_over_non_loopback_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TTS_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    # Non-loopback http:// with API key must be rejected
+    with pytest.raises(ValueError, match="http://"):
+        vm.OpenAICompatibleTTSProvider(api_base="http://api.example.com/v1", api_key="sk-secret")
+
+    with pytest.raises(ValueError, match="http://"):
+        vm.OpenAICompatibleTTSProvider(api_base="http://10.0.0.5:8000/v1", api_key="sk-secret")
+
+    # https:// with API key is allowed
+    p_https = vm.OpenAICompatibleTTSProvider(api_base="https://api.example.com/v1", api_key="sk-secret")
+    assert p_https.api_base == "https://api.example.com/v1"
+
+    # Loopback http:// hosts with API key are allowed
+    for local_url in (
+        "http://localhost:8000/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+    ):
+        p_local = vm.OpenAICompatibleTTSProvider(api_base=local_url, api_key="sk-secret")
+        assert p_local.api_base == local_url
+
+    # Non-loopback http:// WITHOUT API key is allowed
+    p_nokey = vm.OpenAICompatibleTTSProvider(api_base="http://internal-tts.lan/v1", api_key="")
+    assert p_nokey.api_key == ""
+
+
+# ---------------------------------------------------------------------------
+# [R-28] No misleading "retrying in" log on final attempt & CLI error class / DEBUG traceback
+# ---------------------------------------------------------------------------
+
+
+def test_final_attempt_no_retrying_log_and_cli_error_class_and_debug_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def no_sleep(_sec: float) -> None:
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    sem = asyncio.Semaphore(2)
+    lock_p = tmp_path / "rl.lock"
+
+    # 1. With retries=2 and 2 failures, "retrying in" should be logged only ONCE (attempt 1/2), not on final attempt 2/2
+    prov = FakeTTSProvider(fail_effects=[OSError("boom-1"), OSError("boom-2")])
+    with pytest.raises(RuntimeError, match="after 2 attempts"):
+        asyncio.run(
+            vm.ensure_raw_tts(
+                sem=sem,
+                voice="zh-CN-YunxiNeural",
+                rate="+0%",
+                tts_text="测试文本",
+                out_raw=tmp_path / "fail.mp3",
+                meta_path=tmp_path / "fail.meta",
+                min_interval_sec=0.0,
+                retries=2,
+                provider=prov,
+                lock_path=lock_p,
+            )
+        )
+    err_out = capsys.readouterr().err
+    assert err_out.count("retrying in") == 1
+    assert "attempt 2/2" not in err_out
+
+    # 2. main() prints ERROR (<ClassName>): <msg> without traceback when DEBUG != "1"
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["voiceover_master.py", "audit", "--timeline", str(tmp_path / "missing.json"), "--audio-dir", str(tmp_path), "--output", str(tmp_path / "o.json")],
+    )
+    with pytest.raises(SystemExit) as exc1:
+        vm.main()
+    assert exc1.value.code == 1
+    stderr_no_debug = capsys.readouterr().err
+    assert "ERROR (FileNotFoundError):" in stderr_no_debug
+    assert "Traceback" not in stderr_no_debug
+
+    # 3. main() prints traceback when DEBUG=1
+    monkeypatch.setenv("DEBUG", "1")
+    with pytest.raises(SystemExit) as exc2:
+        vm.main()
+    assert exc2.value.code == 1
+    stderr_debug = capsys.readouterr().err
+    assert "ERROR (FileNotFoundError):" in stderr_debug
+    assert "Traceback (most recent call last):" in stderr_debug
+
+
+
 

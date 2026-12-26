@@ -1296,3 +1296,246 @@ def test_launcher_missing_uv_exits_127_and_python_override_passes_flag(tmp_path:
         "--styles-dir",
         "/tmp/demo-styles",
     ]
+
+
+# ---------------------------------------------------------------------------
+# W2-D TDD Tests: R-10, R-20, R-21, R-27, R-28
+# ---------------------------------------------------------------------------
+
+
+def test_r10_read_active_style_rejects_ancestor_symlink_escape_and_falls_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _make_store(tmp_path / "r10-store")
+    store.styles_dir.mkdir(parents=True, exist_ok=True)
+    global_active = {
+        "schemaVersion": "2.0",
+        "name": "global-fallback",
+        "dimensions": VALID_DIMS,
+    }
+    (store.styles_dir / "active_style.json").write_text(json.dumps(global_active), "utf-8")
+
+    # Case 1: src/data is a symlink pointing outside project_dir
+    outside_dir = tmp_path / "outside-data"
+    outside_dir.mkdir()
+    (outside_dir / "storyboard.json").write_text(
+        json.dumps({"styleProfile": "escaped-data", "styleDimensions": VALID_DIMS}), "utf-8"
+    )
+    proj1 = tmp_path / "proj-sym-data"
+    (proj1 / "src").mkdir(parents=True)
+    (proj1 / "src" / "data").symlink_to(outside_dir)
+
+    with caplog.at_level(logging.WARNING, logger=style_store.logger.name):
+        res1 = store.read_active_style(str(proj1))
+    assert res1 is not None
+    assert res1["name"] == "global-fallback"
+    assert any("symlink" in r.message.lower() for r in caplog.records)
+
+    # Case 2: src itself is a symlink pointing outside project_dir
+    caplog.clear()
+    outside_src = tmp_path / "outside-src"
+    (outside_src / "data").mkdir(parents=True)
+    (outside_src / "data" / "storyboard.json").write_text(
+        json.dumps({"styleProfile": "escaped-src", "styleDimensions": VALID_DIMS}), "utf-8"
+    )
+    proj2 = tmp_path / "proj-sym-src"
+    proj2.mkdir()
+    (proj2 / "src").symlink_to(outside_src)
+
+    with caplog.at_level(logging.WARNING, logger=style_store.logger.name):
+        res2 = store.read_active_style(str(proj2))
+    assert res2 is not None
+    assert res2["name"] == "global-fallback"
+    assert any("symlink" in r.message.lower() for r in caplog.records)
+
+    # Case 3: invalid project_dir (plain dir without package.json or storyboard.json) falls back cleanly
+    caplog.clear()
+    plain_dir = tmp_path / "plain-dir"
+    plain_dir.mkdir()
+    with caplog.at_level(logging.WARNING, logger=style_store.logger.name):
+        res3 = store.read_active_style(str(plain_dir))
+    assert res3 is not None
+    assert res3["name"] == "global-fallback"
+    assert caplog.records
+
+
+def test_r20_apply_style_patches_project_before_active_style_no_racy_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _make_store(tmp_path / "r20-store")
+    proj = tmp_path / "r20-proj"
+    sb = proj / "src" / "data" / "storyboard.json"
+    sb.parent.mkdir(parents=True)
+    sb.write_text(json.dumps({"title": "Order Test"}), "utf-8")
+
+    # 1. Successful apply writes storyboard.json BEFORE active_style.json
+    write_order: list[str] = []
+    orig_atomic = style_store._atomic_write_json
+
+    def spy_atomic(path: Path, data: Any) -> None:
+        write_order.append(path.name)
+        orig_atomic(path, data)
+
+    monkeypatch.setattr(style_store, "_atomic_write_json", spy_atomic)
+    res, err = store.apply_style("blueprint-cad", VALID_DIMS, project_dir=str(proj))
+    assert err is None and res is not None
+    assert write_order == ["storyboard.json", "active_style.json"]
+
+    # 2. Corrupt storyboard.json fails WITHOUT ever writing active_style.json
+    write_order.clear()
+    sb.write_text("{corrupt-json", "utf-8")
+    res_bad, err_bad = store.apply_style("linear-dark", VALID_DIMS, project_dir=str(proj))
+    assert res_bad is None and err_bad is not None
+    assert "active_style.json" not in write_order
+    assert json.loads((store.styles_dir / "active_style.json").read_text("utf-8"))["name"] == "blueprint-cad"
+
+    # 3. style_profile.json project write uses a project lock BEFORE active_style.json
+    write_order.clear()
+    seen_locks: list[str] = []
+    real_lock = style_store._file_lock
+    from contextlib import contextmanager  # noqa: PLC0415
+
+    @contextmanager
+    def spy_lock(lock_path: Path, timeout_sec: float = 30.0):
+        seen_locks.append(lock_path.name)
+        with real_lock(lock_path, timeout_sec=timeout_sec):
+            yield
+
+    monkeypatch.setattr(style_store, "_file_lock", spy_lock)
+    pkg_proj = tmp_path / "r20-pkg-proj"
+    pkg_proj.mkdir()
+    (pkg_proj / "package.json").write_text('{"name": "demo"}', "utf-8")
+    res_pkg, err_pkg = store.apply_style("3b1b-theater", VALID_DIMS, project_dir=str(pkg_proj))
+    assert err_pkg is None and res_pkg is not None
+    assert write_order == ["style_profile.json", "active_style.json"]
+    assert len(seen_locks) == 2
+    assert seen_locks[0] != "active_style.lock"
+    assert seen_locks[1] == "active_style.lock"
+
+
+def test_r21_mcp_handlers_async_and_offload_to_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect  # noqa: PLC0415
+
+    store = _make_store(tmp_path / "r21-store", "<html>async-ok</html>")
+    server = srv.create_mcp_server(store)
+
+    # All MCP tool handlers and resource handler must be async def
+    for tool_name in (
+        "open_style_studio",
+        "get_active_style",
+        "app_save_style",
+        "app_delete_style",
+        "app_apply_style",
+    ):
+        tool_obj = server._tool_manager.get_tool(tool_name)
+        assert tool_obj is not None
+        assert inspect.iscoroutinefunction(tool_obj.fn), f"Tool {tool_name} must be async def"
+
+    resource_obj = server._resource_manager._resources[srv.APP_URI]
+    assert inspect.iscoroutinefunction(resource_obj.fn), "Resource style_studio_html must be async def"
+
+    # Verify blocking store.* calls are offloaded via asyncio.to_thread
+    offloaded_fns: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        offloaded_fns.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+
+    async def _exercise() -> None:
+        await server.read_resource(srv.APP_URI)
+        await server.call_tool("open_style_studio", {})
+        await server.call_tool("app_save_style", {"name": "async-style", "dimensions": VALID_DIMS})
+        await server.call_tool("app_apply_style", {"name": "async-style", "dimensions": VALID_DIMS})
+        await server.call_tool("get_active_style", {})
+        await server.call_tool("app_delete_style", {"name": "async-style"})
+
+    asyncio.run(_exercise())
+    assert "read_app_html" in offloaded_fns
+    assert "list_custom_styles" in offloaded_fns
+    assert "read_active_style" in offloaded_fns
+    assert "save_style" in offloaded_fns
+    assert "apply_style" in offloaded_fns
+    assert "delete_style" in offloaded_fns
+
+
+def test_r21_windows_msvcrt_lock_nonblocking_poll_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno  # noqa: PLC0415
+    import types  # noqa: PLC0415
+
+    lock_path = tmp_path / "win.lock"
+
+    # 1. Contended lock retries LK_NBLCK and succeeds once released, then unlocks with LK_UNLCK
+    calls: list[int] = []
+
+    class FakeMsvcrtRetry:
+        LK_NBLCK = 2
+        LK_LOCK = 1
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(fd: int, mode: int, nbytes: int) -> None:
+            calls.append(mode)
+            if mode == 2 and calls.count(2) < 3:
+                raise OSError(errno.EACCES, "Permission denied (locked)")
+
+    monkeypatch.setattr(style_store, "fcntl", None)
+    monkeypatch.setattr(style_store, "msvcrt", FakeMsvcrtRetry)
+    with style_store._file_lock(lock_path, timeout_sec=0.5):
+        pass
+    assert calls == [2, 2, 2, 0]
+
+    # 2. Persistent contention raises TimeoutError
+    class FakeMsvcrtTimeout:
+        LK_NBLCK = 2
+        LK_LOCK = 1
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(fd: int, mode: int, nbytes: int) -> None:
+            if mode == 2:
+                raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+
+    monkeypatch.setattr(style_store, "msvcrt", FakeMsvcrtTimeout)
+    with pytest.raises(TimeoutError, match="Timed out"):
+        with style_store._file_lock(lock_path, timeout_sec=0.05):
+            pass  # pragma: no cover
+
+    # 3. Non-contention errno (e.g. EBADF) fails immediately without retrying
+    ebadf_calls = 0
+
+    class FakeMsvcrtFatal:
+        LK_NBLCK = 2
+        LK_LOCK = 1
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(fd: int, mode: int, nbytes: int) -> None:
+            nonlocal ebadf_calls
+            ebadf_calls += 1
+            raise OSError(errno.EBADF, "Bad file descriptor")
+
+    monkeypatch.setattr(style_store, "msvcrt", FakeMsvcrtFatal)
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        with style_store._file_lock(lock_path, timeout_sec=0.5):
+            pass  # pragma: no cover
+    assert ebadf_calls == 1
+
+
+def test_r27_r28_ui_html_hardening_contracts() -> None:
+    html = (MCP_DIR / "style_studio_app.html").read_text("utf-8")
+    # R-27: shellQuote helper used in CLI export & validateStyleNameClient in applyHydration
+    assert "function shellQuote(" in html
+    assert "shellQuote(state.profileName)" in html
+    assert "validateStyleNameClient(payload.activeStyle.name" in html
+    # R-28: initStorage().catch, try/catch around execCommand('copy'), setInFlight button disabling
+    assert "initStorage().catch(" in html
+    assert "function setInFlight(" in html
+    assert "document.execCommand('copy')" in html
+

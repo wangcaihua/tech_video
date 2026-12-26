@@ -210,8 +210,19 @@ def create_studio_server(
                 return None
             try:
                 raw_bytes = self.rfile.read(length)
+            except OSError as exc:
+                print(
+                    f"[stage_gate:studio] WARN request body read error ({type(exc).__name__}): {exc}",
+                    file=sys.stderr,
+                )
+                try:
+                    self._send_json(400, {"error": "read_error"})
+                except OSError:
+                    pass
+                return None
+            try:
                 body = json.loads(raw_bytes.decode("utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(400, {"error": "invalid_json"})
                 return None
             if not isinstance(body, dict):

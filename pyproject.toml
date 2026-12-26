@@ -1,0 +1,23 @@
+[project]
+name = "tech-video-studio"
+version = "1.0.0"
+description = "End-to-end multi-agent plugin for producing 10-45 minute technical explainer and course videos with Remotion 4.x."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11,<3.14"
+
+[dependency-groups]
+dev = [
+  "pytest",
+  "edge-tts>=7,<8",
+  "miniaudio>=1.60,<2",
+  "numpy>=2,<3",
+  "scipy>=1.14,<2",
+  "soundfile>=0.12.1,<1",
+  "mcp>=1.8.0,<2",
+]
+
+[tool.uv]
+managed = false
+package = false
+

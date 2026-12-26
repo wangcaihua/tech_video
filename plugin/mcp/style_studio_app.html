@@ -464,7 +464,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       return headers;
     }
 
-    function validateStyleNameClient(rawName) {
+    function validateStyleNameClient(rawName, { allowBuiltin = false } = {}) {
       const trimmed = String(rawName == null ? '' : rawName).trim();
       if (!trimmed) {
         return { ok: false, error: '风格名称不能为空' };
@@ -480,10 +480,25 @@ container holding the app. Specify either width or maxWidth, and either height o
       if (lower === 'active_style') {
         return { ok: false, error: 'active_style 为系统保留名称，请换一个名称' };
       }
-      if (PRESETS.some(p => p.name.toLowerCase() === lower)) {
+      if (!allowBuiltin && PRESETS.some(p => p.name.toLowerCase() === lower)) {
         return { ok: false, error: `「${name}」与内置预设重名，请换一个名称` };
       }
       return { ok: true, name };
+    }
+
+    function shellQuote(val) {
+      const s = String(val == null ? '' : val);
+      if (!s) return "''";
+      if (/^[a-zA-Z0-9_@%+=:,./-]+$/.test(s)) return s;
+      return `'${s.replace(/'/g, "'\\''")}'`;
+    }
+
+    function setInFlight(busy) {
+      inFlight = Boolean(busy);
+      for (const id of ['btnPrimaryAction', 'btnHeaderApply', 'btnApplyNow', 'btnApplyAndTell', 'modalConfirm', 'btnSaveInline', 'btnCloneInline']) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = inFlight;
+      }
     }
 
     function escapeHtml(s) {
@@ -558,9 +573,8 @@ container holding the app. Specify either width or maxWidth, and either height o
         if (inp) inp.value = currentProjectDir;
       }
       if (payload.activeStyle && payload.activeStyle.dimensions) {
-        const name = (typeof payload.activeStyle.name === 'string' && payload.activeStyle.name.trim())
-          ? payload.activeStyle.name
-          : 'active-style';
+        const validated = validateStyleNameClient(payload.activeStyle.name, { allowBuiltin: true });
+        const name = validated.ok ? validated.name : 'active-style';
         const normDims = normalizeDimensions(payload.activeStyle.dimensions);
         const matchedPreset = PRESETS.find(p => p.name === name);
         const matchedCustom = !matchedPreset ? customStyles.find(cs => cs.name === name) : null;
@@ -686,7 +700,11 @@ container holding the app. Specify either width or maxWidth, and either height o
           '保存本地风格'
         );
         if (!res.ok) {
-          throw new Error(`保存失败 (HTTP ${res.status})`);
+          let errBody = null;
+          try { errBody = await res.json(); } catch (parseErr) {
+            console.warn('[StyleStudio] save error response JSON parse failed:', parseErr);
+          }
+          throw new Error(errBody?.error || `保存失败 (HTTP ${res.status})`);
         }
         const idx = customStyles.findIndex(s => s.name === cleanProfile.name);
         if (idx >= 0) customStyles[idx] = cleanProfile;
@@ -730,7 +748,11 @@ container holding the app. Specify either width or maxWidth, and either height o
           '删除本地风格'
         );
         if (!res.ok) {
-          throw new Error(`删除失败 (HTTP ${res.status})`);
+          let errBody = null;
+          try { errBody = await res.json(); } catch (parseErr) {
+            console.warn('[StyleStudio] delete error response JSON parse failed:', parseErr);
+          }
+          throw new Error(errBody?.error || `删除失败 (HTTP ${res.status})`);
         }
         customStyles = customStyles.filter(s => s.name !== name);
       } else {
@@ -760,7 +782,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         return;
       }
 
-      inFlight = true;
+      setInFlight(true);
       if (statusEl) { statusEl.style.color = ''; statusEl.textContent = '正在应用...'; }
       setStorageHint('正在应用风格...');
       try {
@@ -846,7 +868,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         if (statusEl) { statusEl.style.color = 'var(--error)'; statusEl.textContent = errMsg; }
         setStorageHint(errMsg, true);
       } finally {
-        inFlight = false;
+        setInFlight(false);
       }
     }
 
@@ -1709,7 +1731,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       const profileObj = { schemaVersion: '2.0', name: state.profileName, dimensions: state.dims };
       document.getElementById('exportPre').textContent = state.exportTab === 'profile'
         ? JSON.stringify(profileObj, null, 2)
-        : `uv run stage_gate.py init --project-dir ./my-video \\\n  --style-profile ${state.profileName}`;
+        : `uv run stage_gate.py init --project-dir ./my-video \\\n  --style-profile ${shellQuote(state.profileName)}`;
     }
 
     function renderUI() {
@@ -1759,7 +1781,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       }
       const name = v.name;
       setModalError('');
-      inFlight = true;
+      setInFlight(true);
       try {
         const cleanDims = normalizeDimensions(state.dims);
         const profile = { schemaVersion: '2.0', name, dimensions: cleanDims, updatedAt: new Date().toISOString() };
@@ -1786,7 +1808,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         setStorageHint(errMsg, true);
         return false;
       } finally {
-        inFlight = false;
+        setInFlight(false);
       }
     }
 
@@ -1795,7 +1817,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       const reqName = state.profileName;
       const reqDims = normalizeDimensions(state.dims);
       const reqSeq = ++mutationSeq;
-      inFlight = true;
+      setInFlight(true);
       try {
         const profile = { schemaVersion: '2.0', name: reqName, dimensions: reqDims, updatedAt: new Date().toISOString() };
         await persistCustomStyle(profile);
@@ -1809,20 +1831,20 @@ container holding the app. Specify either width or maxWidth, and either height o
       } catch (err) {
         setStorageHint(`保存失败：${err?.message || String(err)}`, true);
       } finally {
-        inFlight = false;
+        setInFlight(false);
       }
     }
 
     async function handleDeleteCustom(name) {
       if (inFlight) return;
-      inFlight = true;
+      setInFlight(true);
       try {
         await deleteCustomStyle(name);
         setStorageHint(`✓ 已删除风格 (${name})`);
       } catch (err) {
         setStorageHint(`删除失败：${err?.message || String(err)}`, true);
       } finally {
-        inFlight = false;
+        setInFlight(false);
       }
     }
 
@@ -1941,12 +1963,27 @@ container holding the app. Specify either width or maxWidth, and either height o
 
     document.getElementById('btnCopyExport').addEventListener('click', async () => {
       const txt = document.getElementById('exportPre').textContent;
-      try { await navigator.clipboard.writeText(txt); } catch (err) {
+      let copied = true;
+      try {
+        await navigator.clipboard.writeText(txt);
+      } catch (err) {
         console.warn('[StyleStudio] clipboard.writeText failed, falling back to execCommand:', err);
-        const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          copied = document.execCommand('copy') !== false;
+        } catch (execErr) {
+          console.warn('[StyleStudio] execCommand copy failed:', execErr);
+          copied = false;
+        } finally {
+          ta.remove();
+        }
       }
       const b = document.getElementById('btnCopyExport');
-      b.textContent = '已复制 ✓';
+      b.textContent = copied ? '已复制 ✓' : '复制失败';
+      if (!copied) setStorageHint('复制失败，请手动选中导出内容复制', true);
       if (copyTimer) clearTimeout(copyTimer);
       copyTimer = setTimeout(() => { b.textContent = '复制'; copyTimer = null; }, 1200);
     });
@@ -1970,7 +2007,7 @@ container holding the app. Specify either width or maxWidth, and either height o
         return;
       }
       if (inFlight) { e.target.value = ''; return; }
-      inFlight = true;
+      setInFlight(true);
       try {
         const obj = JSON.parse(await f.text());
         if (!obj || typeof obj !== 'object' || !obj.dimensions || typeof obj.dimensions !== 'object' || Array.isArray(obj.dimensions)) {
@@ -1999,7 +2036,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       } catch (err) {
         setStorageHint(`导入失败：${err?.message || '无法解析 JSON 文件'}`, true);
       } finally {
-        inFlight = false;
+        setInFlight(false);
         e.target.value = '';
       }
     });
@@ -2009,7 +2046,10 @@ container holding the app. Specify either width or maxWidth, and either height o
     document.getElementById('projectDirInput')?.addEventListener('input', (e) => { currentProjectDir = e.target.value; });
 
     // === 7. Bootstrap & Testability Hooks ===
-    const initStoragePromise = initStorage();
+    const initStoragePromise = initStorage().catch((err) => {
+      console.warn('[StyleStudio] initStorage failed:', err);
+      setStorageHint(`初始化失败：${err?.message || String(err)}`, true);
+    });
     if (typeof window !== 'undefined') {
       window.__styleStudioInitPromise = initStoragePromise;
     }

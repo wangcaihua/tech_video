@@ -27,9 +27,9 @@ from __future__ import annotations
 
 import argparse
 import http.server
-import shutil
-import subprocess
+import os
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -220,7 +220,9 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command == "state":
             cmd_state(args)
     except Exception as exc:
-        print(f"[stage_gate] ERROR: {exc}", file=sys.stderr)
+        print(f"[stage_gate] ERROR ({type(exc).__name__}): {exc}", file=sys.stderr)
+        if os.environ.get("DEBUG") == "1":
+            traceback.print_exc(file=sys.stderr)
         sys.exit(1)
 
 

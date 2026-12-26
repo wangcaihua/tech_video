@@ -34,11 +34,7 @@ def _resolve_node_bin() -> str | None:
         candidate = Path(ref) / "bin" / "node"
         if candidate.is_file():
             return str(candidate)
-    found = shutil.which("node")
-    if found:
-        return found
-    fallback = Path("/Users/bytedance/code/hibot_engine/tmp/remotion-explainer/bin/node")
-    return str(fallback) if fallback.is_file() else None
+    return shutil.which("node")
 
 
 def _write_fake_worker(tmp_path: Path, body: str) -> Path:
@@ -478,7 +474,7 @@ def test_cmd_render_shots_dynamic_queue_and_cache_reuse(
         if "render" in cmd:
             timeouts_seen.append(("render", kwargs.get("timeout")))
             out_mp4 = Path(cmd[4])
-            sid = out_mp4.name.replace(".tmp.mp4", "")
+            sid = out_mp4.name.split(".", 1)[0]
             if sid == "shot-01":
                 assert shot03_done.wait(timeout=5.0), "Timed out waiting for shot-03 work-stealing"
             out_mp4.write_bytes(b"\x00" * 4096)
@@ -591,7 +587,7 @@ def _patch_concurrent_mocks(
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "render" in cmd:
             out_mp4 = Path(cmd[4])
-            sid = out_mp4.name.replace(".tmp.mp4", "")
+            sid = out_mp4.name.split(".", 1)[0]
             if fail_render_shot and sid == fail_render_shot:
                 return subprocess.CompletedProcess(cmd, 1, "", "gpu crash")
             out_mp4.write_bytes(b"\x00" * 4096)
@@ -605,7 +601,7 @@ def _patch_concurrent_mocks(
             # Read totalFrames from shot mp4 count (each shot ~ 24 frames)
             frames = state["total_frames"]
         else:
-            sid = path.name.replace(".tmp.mp4", "").replace(".mp4", "")
+            sid = path.name.split(".", 1)[0]
             props = json.loads((tmp_path / "cache" / "props" / f"{sid}_props.json").read_text("utf-8"))
             frames = int(props["shot"]["durationInFrames"])
             state["total_frames"] = state.get("total_frames", 0) + (0 if sid in state.setdefault("counted", set()) else frames)
@@ -1057,10 +1053,12 @@ def test_mux_and_verify_cleans_up_tmp_mp4_on_failure(
     master_wav = tmp_path / "master.wav"
     master_wav.write_bytes(b"fake")
     out_mp4 = tmp_path / "final.mp4"
-    tmp_final = out_mp4.with_suffix(".tmp.mp4")
+    seen_tmp: list[Path] = []
 
     def failing_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        Path(cmd[-1]).write_bytes(b"\x00" * 4096)
+        tmp_p = Path(cmd[-1])
+        seen_tmp.append(tmp_p)
+        tmp_p.write_bytes(b"\x00" * 4096)
         raise exc_to_raise
 
     monkeypatch.setattr(subprocess, "run", failing_run)
@@ -1077,7 +1075,8 @@ def test_mux_and_verify_cleans_up_tmp_mp4_on_failure(
             expected_width=1920,
             expected_height=1080,
         )
-    assert not tmp_final.exists(), ".tmp.mp4 should be cleaned up on ffmpeg failure/timeout"
+    assert seen_tmp and not seen_tmp[0].exists(), ".tmp.mp4 should be cleaned up on ffmpeg failure/timeout"
+    assert not list(tmp_path.glob("*.tmp.mp4"))
     assert not out_mp4.exists()
 
 
@@ -1610,3 +1609,520 @@ def test_build_parser_shared_options_and_main_dispatch(
         vp.main()
     assert exc_info.value.code == 1
     assert "boom-main" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# W2-B Hardening TDD Suite (R-01, R-06, R-07, R-08, R-11, R-13, R-17, R-26, R-28, R-31)
+# ---------------------------------------------------------------------------
+
+
+def test_r01_resolve_node_bin_no_personal_path_leak(monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+
+    monkeypatch.delenv("REMOTION_NODE_REF", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert _resolve_node_bin() is None
+    fn_src = inspect.getsource(_resolve_node_bin)
+    assert "/Users/" not in fn_src
+    assert "hibot_engine" not in fn_src
+
+
+def test_r06_render_shot_with_retry_respects_abort_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Pre-set abort_event aborts immediately without running CLI or worker_factory
+    abort_ev = threading.Event()
+    abort_ev.set()
+    factory_called = False
+    cli_called = False
+
+    def bad_factory() -> Any:
+        nonlocal factory_called
+        factory_called = True
+        return None
+
+    def bad_run(*a: Any, **k: Any) -> Any:
+        nonlocal cli_called
+        cli_called = True
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", bad_run)
+    with pytest.raises(RuntimeError, match="abort"):
+        vp._render_shot_with_retry(
+            sid="shot-abort-1",
+            dur_f=30,
+            sig="sig-a1",
+            shots_cache_dir=tmp_path,
+            force_all=False,
+            force_set=set(),
+            ffprobe_bin="/usr/bin/ffprobe",
+            retries=2,
+            worker_inst=None,
+            worker_payload_base={},
+            cli_cmd_builder=lambda p: ["remotion", "render", str(p)],
+            project_dir=tmp_path,
+            env={},
+            worker_factory=bad_factory,
+            abort_event=abort_ev,
+        )
+    assert not factory_called
+    assert not cli_called
+
+    # 2. Setting abort_event during retry backoff wakes up immediately and skips worker respawn
+    abort_ev2 = threading.Event()
+    respawn_calls = 0
+
+    class CrashWorker:
+        def run_job(self, payload: dict[str, Any], timeout_sec: float = 300.0) -> dict[str, Any]:
+            # Signal abort while failing so backoff wait should wake up immediately
+            threading.Timer(0.05, abort_ev2.set).start()
+            raise RuntimeError("boom")
+
+        def close(self, *, force: bool = False) -> None:
+            pass
+
+    def tracking_factory() -> Any:
+        nonlocal respawn_calls
+        respawn_calls += 1
+        return CrashWorker()
+
+    t0 = time.perf_counter()
+    with pytest.raises(RuntimeError):
+        vp._render_shot_with_retry(
+            sid="shot-abort-2",
+            dur_f=30,
+            sig="sig-a2",
+            shots_cache_dir=tmp_path,
+            force_all=False,
+            force_set=set(),
+            ffprobe_bin="/usr/bin/ffprobe",
+            retries=2,
+            worker_inst=CrashWorker(),
+            worker_payload_base={"type": "render", "id": "shot-abort-2"},
+            cli_cmd_builder=lambda p: ["remotion", "render", str(p)],
+            project_dir=tmp_path,
+            env={},
+            worker_factory=tracking_factory,
+            retry_backoff_base=10.0,
+            abort_event=abort_ev2,
+        )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.5, f"Expected abort_event.wait to wake quickly, took {elapsed:.2f}s"
+
+
+def test_r06_concurrent_abort_during_worker_handshake_force_closes_new_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = {
+        "fps": 30,
+        "shots": [
+            {"id": "shot-01", "segments": ["a"]},
+            {"id": "shot-02", "segments": ["b"]},
+        ],
+    }
+    manifest_path = tmp_path / "storyboard.json"
+    manifest_path.write_text(json.dumps(manifest), "utf-8")
+
+    handshake_entered = threading.Event()
+    release_handshake = threading.Event()
+    force_closed: list[bool] = []
+    _patch_concurrent_mocks(monkeypatch, tmp_path, fail_producer_shot="shot-01")
+    orig_ensure_pcm = vm.ensure_raw_tts_with_pcm
+
+    async def gated_ensure(*, out_raw: Path, **kwargs: Any) -> tuple[bool, np.ndarray | None]:
+        import asyncio
+        await asyncio.to_thread(handshake_entered.wait, 3.0)
+        # Release handshake slightly after producer raises so abort_event is already set
+        threading.Timer(0.05, release_handshake.set).start()
+        return await orig_ensure_pcm(out_raw=out_raw, **kwargs)
+
+    monkeypatch.setattr(vm, "ensure_raw_tts_with_pcm", gated_ensure)
+
+    class SlowHandshakeWorker:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            handshake_entered.set()
+            release_handshake.wait(timeout=3.0)
+
+        def run_job(self, payload: dict[str, Any], timeout_sec: float = 300.0) -> dict[str, Any]:
+            raise AssertionError("run_job should never be called after abort")
+
+        def close(self, *, force: bool = False) -> None:
+            force_closed.append(force)
+
+    monkeypatch.setattr(vp, "can_use_persistent_worker", lambda *a, **k: "/usr/bin/node")
+    monkeypatch.setattr(vp, "PersistentRenderWorker", SlowHandshakeWorker)
+
+    args = _make_concurrent_args(tmp_path, manifest_path, workers=1, no_persistent_browser=False)
+    with pytest.raises(RuntimeError, match="TTS upstream exploded"):
+        vp.cmd_concurrent(args)
+
+    assert any(force_closed), f"Worker spawned during abort handshake must be force-closed, got {force_closed}"
+
+
+def test_r07_cmd_render_shots_force_closes_active_workers_on_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tl = {
+        "fps": 30,
+        "width": 1920,
+        "height": 1080,
+        "totalFrames": 60,
+        "totalDurationSec": 2.0,
+        "chapters": [{"id": "ch1", "index": 1, "title": "Ch1"}],
+        "shots": [
+            {"id": "shot-01", "chapterId": "ch1", "startFrame": 0, "durationInFrames": 30, "segments": []},
+            {"id": "shot-02", "chapterId": "ch1", "startFrame": 30, "durationInFrames": 30, "segments": []},
+        ],
+    }
+    tl_path = tmp_path / "timeline.json"
+    tl_path.write_text(json.dumps(tl), "utf-8")
+
+    bundle_dir = tmp_path / "cache" / "bundle"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "index.js").write_text("ok", "utf-8")
+
+    w1_in_job = threading.Event()
+    w1_unblock = threading.Event()
+    force_closed: list[bool] = []
+
+    class TrackingWorker:
+        def run_job(self, payload: dict[str, Any], timeout_sec: float = 300.0) -> dict[str, Any]:
+            if payload["id"] == "shot-01":
+                w1_in_job.set()
+                w1_unblock.wait(timeout=5.0)
+                raise RuntimeError("force-closed")
+            w1_in_job.wait(timeout=3.0)
+            raise KeyboardInterrupt("user cancelled")
+
+        def close(self, *, force: bool = False) -> None:
+            force_closed.append(force)
+            w1_unblock.set()
+
+    monkeypatch.setattr(vp, "find_remotion_cmd", lambda *a, **k: ["remotion"])
+    monkeypatch.setattr(vp, "find_bin", lambda name, *a, **k: f"/usr/bin/{name}")
+    monkeypatch.setattr(vp, "can_use_persistent_worker", lambda *a, **k: "/usr/bin/node")
+    monkeypatch.setattr(vp, "PersistentRenderWorker", lambda *a, **k: TrackingWorker())
+
+    args = _make_render_shots_args(
+        tmp_path, tl_path, workers=2, skip_bundle=True, no_persistent_browser=False, retries=0
+    )
+    t0 = time.perf_counter()
+    with pytest.raises(KeyboardInterrupt):
+        vp.cmd_render_shots(args)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 3.0, f"cmd_render_shots took {elapsed:.2f}s waiting on blocked worker"
+    assert any(force_closed), f"Expected close(force=True) on hung worker in cmd_render_shots, got {force_closed}"
+
+
+def test_r08_render_worker_mjs_has_timed_close_and_global_rejection_handlers() -> None:
+    src = (SCRIPTS_DIR / "render_worker.mjs").read_text("utf-8")
+    assert "function closeBrowserWithTimeout" in src
+    assert "unhandledRejection" in src
+    assert "uncaughtException" in src
+    assert ".catch(" in src
+    # No untimed direct `await browser.close(` calls left
+    assert "await browser.close(" not in src
+
+
+def test_r11_build_tool_env_and_windows_remotion_cmd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vp_src = (SCRIPTS_DIR / "video_pipeline.py").read_text("utf-8")
+    assert "pc.build_tool_env(" in vp_src
+    assert "/opt/homebrew/bin:/usr/local/bin:" not in vp_src
+
+    bin_dir = tmp_path / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    remotion_cmd = bin_dir / "remotion.cmd"
+    remotion_cmd.write_text("@echo off\n", "utf-8")
+
+    monkeypatch.setattr(rwc.sys, "platform", "win32")
+    assert rwc.find_remotion_cmd(tmp_path) == [str(remotion_cmd)]
+
+
+@pytest.mark.parametrize(
+    "bad_shots",
+    [
+        [{"id": "shot-empty", "segments": []}],
+        [{"id": "shot-missing-seg"}],
+        [{"id": "shot-bad-type", "segments": [123]}],
+        [{"id": "shot-bad-dict", "segments": [{"noText": True}]}],
+    ],
+)
+def test_r13_cmd_concurrent_rejects_empty_or_invalid_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_shots: list[dict[str, Any]]
+) -> None:
+    manifest_path = tmp_path / "storyboard.json"
+    manifest_path.write_text(json.dumps({"fps": 30, "shots": bad_shots}), "utf-8")
+    monkeypatch.setattr(vp, "find_remotion_cmd", lambda *a, **k: ["remotion"])
+    monkeypatch.setattr(vp, "find_bin", lambda name, *a, **k: f"/usr/bin/{name}")
+    args = _make_concurrent_args(tmp_path, manifest_path)
+    with pytest.raises(ValueError, match=bad_shots[0]["id"]):
+        vp.cmd_concurrent(args)
+
+
+@pytest.mark.parametrize(
+    "bad_shot",
+    [
+        {"id": "shot-neg-start", "startFrame": -1, "durationInFrames": 30},
+        {"id": "shot-zero-dur", "startFrame": 0, "durationInFrames": 0},
+        {"id": "shot-neg-dur", "startFrame": 0, "durationInFrames": -5},
+        {"id": "shot-bool-dur", "startFrame": 0, "durationInFrames": True},
+    ],
+)
+def test_r13_cmd_render_shots_rejects_invalid_frame_bounds(
+    tmp_path: Path, bad_shot: dict[str, Any]
+) -> None:
+    tl = {"fps": 30, "totalFrames": 30, "totalDurationSec": 1.0, "shots": [bad_shot]}
+    tl_path = tmp_path / "timeline.json"
+    tl_path.write_text(json.dumps(tl), "utf-8")
+    with pytest.raises(ValueError, match=bad_shot["id"]):
+        vp.cmd_render_shots(_make_render_shots_args(tmp_path, tl_path))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group cleanup test")
+def test_r17_persistent_worker_close_thread_safe_and_kills_surviving_pgid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    _write_fake_worker(
+        tmp_path,
+        (
+            "import json, subprocess, sys\n"
+            f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(grandchild_pid_file)!r}, 'w').write(str(gc.pid))\n"
+            "sys.stdout.write(json.dumps({'ready': True}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "# Main worker exits immediately while grandchild stays alive in same process group\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    monkeypatch.setattr(rwc, "SCRIPTS_DIR", tmp_path)
+
+    worker = rwc.PersistentRenderWorker(
+        sys.executable, tmp_path, tmp_path, os.environ.copy(), handshake_timeout_sec=5.0
+    )
+    assert hasattr(worker, "_close_lock")
+    assert hasattr(worker, "_closed")
+    assert worker._pgid == worker.proc.pid
+
+    # Wait for main worker to exit while grandchild is still alive
+    worker.proc.wait(timeout=3.0)
+    assert worker.proc.poll() is not None
+    gc_pid = int(grandchild_pid_file.read_text("utf-8").strip())
+    # Confirm grandchild is alive before close()
+    os.kill(gc_pid, 0)
+
+    # Concurrent close() calls must be thread-safe and kill the surviving grandchild in _pgid
+    threads = [threading.Thread(target=lambda: worker.close(force=True)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert worker._closed is True
+    # Give OS a moment to reap grandchild
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"Grandchild pid {gc_pid} survived PersistentRenderWorker.close(force=True)"
+
+
+def test_r26_tmp_mp4_filenames_include_pid_and_unique_hex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_mux_tmps: list[str] = []
+    seen_shot_tmps: list[str] = []
+    pid_str = str(os.getpid())
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        out_p = Path(cmd[-1])
+        if "render" in cmd:
+            seen_shot_tmps.append(out_p.name)
+        else:
+            seen_mux_tmps.append(out_p.name)
+        out_p.write_bytes(b"\x00" * 4096)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(vp, "verify_shot_mp4", lambda *a, **k: True)
+    monkeypatch.setattr(
+        vp,
+        "ffprobe_json",
+        lambda _b, _p: {
+            "streams": [
+                {"codec_type": "video", "nb_frames": "30", "duration": "1.0", "width": 1920, "height": 1080},
+                {"codec_type": "audio", "duration": "1.0"},
+            ]
+        },
+    )
+
+    for _ in range(2):
+        vp._render_shot_with_retry(
+            sid="shot-u",
+            dur_f=30,
+            sig="sig-u",
+            shots_cache_dir=tmp_path,
+            force_all=True,
+            force_set=set(),
+            ffprobe_bin="/usr/bin/ffprobe",
+            retries=0,
+            worker_inst=None,
+            worker_payload_base={},
+            cli_cmd_builder=lambda p: ["remotion", "render", str(p)],
+            project_dir=tmp_path,
+            env={},
+        )
+        shot_p = tmp_path / "shot-u.mp4"
+        wav_p = tmp_path / "master.wav"
+        wav_p.write_bytes(b"RIFF")
+        vp.mux_and_verify(
+            "/usr/bin/ffmpeg",
+            "/usr/bin/ffprobe",
+            [str(shot_p)],
+            wav_p,
+            tmp_path / "concat.txt",
+            tmp_path / "out.mp4",
+            "192k",
+            30,
+            1920,
+            1080,
+        )
+
+    pat = re.compile(rf"\.{pid_str}\.[0-9a-f]{{8}}\.tmp\.mp4$")
+    assert len(seen_shot_tmps) == 2 and seen_shot_tmps[0] != seen_shot_tmps[1]
+    assert all(pat.search(n) for n in seen_shot_tmps), f"Unexpected shot tmp names: {seen_shot_tmps}"
+    assert len(seen_mux_tmps) == 2 and seen_mux_tmps[0] != seen_mux_tmps[1]
+    assert all(pat.search(n) for n in seen_mux_tmps), f"Unexpected mux tmp names: {seen_mux_tmps}"
+
+
+def test_r28_main_prints_exception_class_and_optional_debug_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(_a: Any) -> None:
+        raise ValueError("bad-arg-value")
+
+    monkeypatch.setattr(vp, "cmd_concurrent", boom)
+    monkeypatch.setattr(sys, "argv", ["video_pipeline.py", "concurrent", "--output", "a.mp4", "--report", "r.json"])
+
+    monkeypatch.delenv("DEBUG", raising=False)
+    with pytest.raises(SystemExit) as exc1:
+        vp.main()
+    assert exc1.value.code == 1
+    err1 = capsys.readouterr().err
+    assert "ERROR (ValueError): bad-arg-value" in err1
+    assert "Traceback" not in err1
+
+    monkeypatch.setenv("DEBUG", "1")
+    with pytest.raises(SystemExit) as exc2:
+        vp.main()
+    assert exc2.value.code == 1
+    err2 = capsys.readouterr().err
+    assert "ERROR (ValueError): bad-arg-value" in err2
+    assert "Traceback (most recent call last):" in err2
+
+
+def test_r31_concurrent_persistent_worker_e2e_success_and_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = {
+        "title": "Persistent E2E",
+        "fps": 30,
+        "width": 1920,
+        "height": 1080,
+        "chapters": [
+            {"id": "ch1", "index": 1, "title": "Intro"},
+            {"id": "ch2", "index": 2, "title": "Core"},
+        ],
+        "shots": [
+            {"id": "shot-01", "chapterId": "ch1", "segments": ["第一句"]},
+            {"id": "shot-02", "chapterId": "ch1", "segments": ["第二句"]},
+            {"id": "shot-03", "chapterId": "ch2", "segments": ["第三句"]},
+            {"id": "shot-04", "chapterId": "ch2", "segments": ["第四句"]},
+        ],
+    }
+    manifest_path = tmp_path / "storyboard.json"
+    manifest_path.write_text(json.dumps(manifest), "utf-8")
+
+    # --- 1. Success path with 2 persistent stub workers ---
+    _patch_concurrent_mocks(monkeypatch, tmp_path, rms_values=[-18.5] * 4)
+    jobs_rendered: list[str] = []
+    workers_created = 0
+    workers_closed = 0
+    lock = threading.Lock()
+
+    class StubPersistentWorker:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            nonlocal workers_created
+            with lock:
+                workers_created += 1
+
+        def run_job(self, payload: dict[str, Any], timeout_sec: float = 300.0) -> dict[str, Any]:
+            Path(payload["output"]).write_bytes(b"\x00" * 4096)
+            with lock:
+                jobs_rendered.append(str(payload["id"]))
+            return {"ok": True, "id": payload["id"]}
+
+        def close(self, *, force: bool = False) -> None:
+            nonlocal workers_closed
+            with lock:
+                workers_closed += 1
+
+    monkeypatch.setattr(vp, "can_use_persistent_worker", lambda *a, **k: "/usr/bin/node")
+    monkeypatch.setattr(vp, "PersistentRenderWorker", StubPersistentWorker)
+
+    args_ok = _make_concurrent_args(
+        tmp_path, manifest_path, workers=2, no_persistent_browser=False, retries=0
+    )
+    vp.cmd_concurrent(args_ok)
+
+    assert sorted(jobs_rendered) == ["shot-01", "shot-02", "shot-03", "shot-04"]
+    assert workers_created == 2
+    assert workers_closed == workers_created
+    report = json.loads(Path(args_ok.report).read_text("utf-8"))
+    assert report["passed"] is True
+    assert len(report["renderResults"]) == 4
+
+    # --- 2. Abort path: worker fails on shot-02 -> all active workers closed ---
+    tmp_abort = tmp_path / "abort_run"
+    tmp_abort.mkdir()
+    manifest_abort = tmp_abort / "storyboard.json"
+    manifest_abort.write_text(json.dumps(manifest), "utf-8")
+    _patch_concurrent_mocks(monkeypatch, tmp_abort, rms_values=[-18.5] * 4)
+
+    abort_created = 0
+    abort_closed = 0
+
+    class FailingPersistentWorker:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            nonlocal abort_created
+            with lock:
+                abort_created += 1
+
+        def run_job(self, payload: dict[str, Any], timeout_sec: float = 300.0) -> dict[str, Any]:
+            if payload["id"] == "shot-02":
+                return {"ok": False, "error": "simulated render failure"}
+            Path(payload["output"]).write_bytes(b"\x00" * 4096)
+            return {"ok": True, "id": payload["id"]}
+
+        def close(self, *, force: bool = False) -> None:
+            nonlocal abort_closed
+            with lock:
+                abort_closed += 1
+
+    monkeypatch.setattr(vp, "can_use_persistent_worker", lambda *a, **k: "/usr/bin/node")
+    monkeypatch.setattr(vp, "PersistentRenderWorker", FailingPersistentWorker)
+
+    args_abort = _make_concurrent_args(
+        tmp_abort, manifest_abort, workers=2, no_persistent_browser=False, retries=0
+    )
+    with pytest.raises(RuntimeError, match="shot-02"):
+        vp.cmd_concurrent(args_abort)
+    assert abort_created >= 1
+    assert abort_closed == abort_created

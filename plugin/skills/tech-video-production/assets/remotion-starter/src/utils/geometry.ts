@@ -38,6 +38,9 @@ export function getQuadBezierPoint(
 
 /** Returns the active 0-based beat index for `localFrame` given `beatFrames`. */
 export function getActiveBeatIndex(localFrame: number, beatFrames: number[]): number {
+  if (!Array.isArray(beatFrames) || beatFrames.length === 0) {
+    return 0;
+  }
   let idx = 0;
   for (let i = 0; i < beatFrames.length; i++) {
     if (localFrame >= beatFrames[i] - 2) {
