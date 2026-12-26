@@ -1,0 +1,20 @@
+{
+  "_comment": "Baseline TTS-only spoken pronunciation dictionary for Mandarin technical explainers. Screen subtitles remain verbatim; only text sent to TTS is normalized. Longer keys are matched before shorter keys. Add project-specific terms via --pronunciation-dict or manifest pronunciationDict.",
+  "托管子进程": "托管紫进程",
+  "托管子目录": "托管紫目录",
+  "隐藏子目录": "隐藏紫目录",
+  "工作子目录": "工作紫目录",
+  "内调模型": "内掉模型",
+  "先调运行时": "先掉运行时",
+  "先调接口": "先掉接口",
+  "先调工具": "先掉工具",
+  "直调外部": "直掉外部",
+  "再调工具": "再掉工具",
+  "调用": "掉用",
+  "五行预览": "五航预览",
+  "多行代码": "多航代码",
+  "单行目录": "单航目录",
+  "六行精炼": "六航精炼",
+  "塞进": "腮进",
+  "硬塞": "硬腮"
+}

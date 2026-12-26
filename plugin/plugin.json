@@ -1,0 +1,11 @@
+{
+  "name": "tech-video-studio",
+  "displayName": "Tech Video Studio",
+  "version": "1.0.0",
+  "description": "End-to-end multi-agent studio for 10-45 minute technical explainers and courses: 7 fixed-role agents (producer, researcher, verifier, scriptwriter, reviewer, remotion engineer, media QA) plus in-process TTS mastering, GPU concurrent rendering, and strict code stage gates.",
+  "suggestedPrompts": [
+    "Produce a 10-minute technical explainer video from this codebase using our 4-stage gated pipeline",
+    "Run /swarm with Tech Video Studio roles to build a 45-minute course video in parallel",
+    "Master and audit existing Edge TTS voiceover tracks for zero-cutoff and broadcast loudness"
+  ]
+}

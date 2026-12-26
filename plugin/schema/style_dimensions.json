@@ -1,0 +1,168 @@
+{
+  "schemaVersion": "2.0",
+  "validDimensions": {
+    "canvas": [
+      "obsidian",
+      "slate-dark",
+      "warm-paper",
+      "pure-white",
+      "terminal-dark",
+      "blueprint-navy"
+    ],
+    "accent": [
+      "electric-blue",
+      "chalk-cyan",
+      "editorial-red",
+      "warm-amber",
+      "terminal-green",
+      "monochrome"
+    ],
+    "backdrop": [
+      "solid",
+      "dots",
+      "grid",
+      "spotlight"
+    ],
+    "typography": [
+      "geometric",
+      "editorial",
+      "mono-tech"
+    ],
+    "surface": [
+      "borderless",
+      "glass",
+      "brutalist"
+    ],
+    "hud": [
+      "clean",
+      "minimal",
+      "full"
+    ],
+    "subtitle": [
+      "cinema",
+      "pill",
+      "broadcast",
+      "none"
+    ],
+    "density": [
+      "airy",
+      "balanced",
+      "compact"
+    ],
+    "diagramLine": [
+      "bezier-glow",
+      "ortho-solid",
+      "minimal-thin"
+    ],
+    "chartStyle": [
+      "curved-area",
+      "sharp-bar",
+      "tufte-minimal"
+    ],
+    "chartPalette": [
+      "categorical",
+      "sequential",
+      "diverging"
+    ],
+    "motion": [
+      "snappy",
+      "cinematic",
+      "restrained"
+    ],
+    "audioMood": [
+      "pure-voice",
+      "bgm-duck",
+      "bgm-duck-sfx"
+    ]
+  },
+  "builtinPresetNames": [
+    "3b1b-theater",
+    "linear-dark",
+    "economist-paper",
+    "apple-keynote",
+    "swiss-magazine",
+    "cyber-kernel",
+    "anthropic-warm",
+    "fireship-fast",
+    "stripe-docs",
+    "blueprint-cad",
+    "minimal-mono",
+    "bloomberg-data"
+  ],
+  "chartPalettes": {
+    "categorical": [
+      "#3B82F6",
+      "#10B981",
+      "#F59E0B",
+      "#F43F5E",
+      "#A855F7",
+      "#06B6D4"
+    ],
+    "diverging": [
+      "#2563EB",
+      "#38BDF8",
+      "#94A3B8",
+      "#FBBF24",
+      "#F97316",
+      "#E11D48"
+    ],
+    "sequential": {
+      "default": [
+        "#60A5FA",
+        "#3B82F6",
+        "#2563EB",
+        "#1D4ED8",
+        "#38BDF8",
+        "#93C5FD"
+      ],
+      "electric-blue": [
+        "#60A5FA",
+        "#3B82F6",
+        "#2563EB",
+        "#1D4ED8",
+        "#38BDF8",
+        "#93C5FD"
+      ],
+      "chalk-cyan": [
+        "#58C4DD",
+        "#22D3EE",
+        "#06B6D4",
+        "#0891B2",
+        "#5CD0B3",
+        "#67E8F9"
+      ],
+      "editorial-red": [
+        "#FB7185",
+        "#F43F5E",
+        "#E11D48",
+        "#BE123C",
+        "#FDA4AF",
+        "#9F1239"
+      ],
+      "warm-amber": [
+        "#FCD34D",
+        "#FBBF24",
+        "#F59E0B",
+        "#D97706",
+        "#B45309",
+        "#FDE68A"
+      ],
+      "terminal-green": [
+        "#34D399",
+        "#10B981",
+        "#059669",
+        "#047857",
+        "#6EE7B7",
+        "#2DD4BF"
+      ],
+      "monochrome": [
+        "#F4F4F5",
+        "#D4D4D8",
+        "#A1A1AA",
+        "#71717A",
+        "#52525B",
+        "#27272A"
+      ]
+    }
+  }
+}

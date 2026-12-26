@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "style-studio": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/style-studio-mcp",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
