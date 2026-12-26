@@ -30,3 +30,8 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Installed third-party Remotion skills (remotion-dev/skills)
+.agents/skills/remotion-*/
+!.agents/skills/remotion-env-setup/
+skills-lock.json

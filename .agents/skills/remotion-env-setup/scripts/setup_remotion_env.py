@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ AUDIO_PYTHON_DEPS: tuple[str, ...] = (
     "soundfile>=0.12.1,<1.0.0",
 )
 MCP_PYTHON_DEPS: tuple[str, ...] = ("mcp>=1.8.0,<2",)
+TEST_PYTHON_DEPS: tuple[str, ...] = ("pytest",)
 
 PROBE_TIMEOUT_SEC = 20
 INSTALL_TIMEOUT_SEC = 600
@@ -70,7 +72,7 @@ def build_search_env(project_dir: Path | None = None) -> dict[str, str]:
     extra.append(str(home / ".local" / "bin"))
     extra.append(str(home / ".cargo" / "bin"))
     if sys.platform == "darwin":
-        extra.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+        extra.extend(["/opt/homebrew/opt/node@22/bin", "/opt/homebrew/bin", "/usr/local/bin"])
     elif sys.platform != "win32":
         extra.extend(["/usr/local/bin", "/usr/bin"])
     current = env.get("PATH", "")
@@ -145,11 +147,40 @@ def check_cjk_fonts(env: dict[str, str]) -> dict[str, Any]:
     return {"ok": False, "detail": "No Chinese (zh) font found via fc-list; install fonts-noto-cjk"}
 
 
+def check_remotion_skills(workspace_dir: Path | None = None) -> dict[str, Any]:
+    """Check whether official remotion-dev/skills (remotion-best-practices) are installed."""
+    candidates: list[Path] = []
+    if workspace_dir is not None:
+        candidates.append(workspace_dir / ".agents" / "skills" / "remotion-best-practices" / "SKILL.md")
+    candidates.append(Path.cwd() / ".agents" / "skills" / "remotion-best-practices" / "SKILL.md")
+    candidates.append(Path.home() / ".agents" / "skills" / "remotion-best-practices" / "SKILL.md")
+    seen: set[Path] = set()
+    for cand in candidates:
+        resolved = cand.expanduser()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file():
+            return {
+                "ok": True,
+                "path": str(resolved.parent),
+                "detail": f"installed ({resolved.parent.parent})",
+            }
+    return {
+        "ok": False,
+        "path": None,
+        "detail": "missing remotion-dev/skills (npx -y skills add remotion-dev/skills -y)",
+    }
+
+
 def check_environment(
     *,
     project_dir: Path | None = None,
     include_mcp: bool = True,
     check_python_wheels: bool = True,
+    check_skills: bool = True,
+    check_browser: bool = True,
+    workspace_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run non-destructive environment diagnostics and return structured report."""
     env = build_search_env(project_dir)
@@ -198,8 +229,8 @@ def check_environment(
     # 5. Python audio/DSP/MCP wheels via uv cache (offline probe when --check-only)
     if check_python_wheels:
         if checks["uv"]["ok"]:
-            deps = list(AUDIO_PYTHON_DEPS) + (list(MCP_PYTHON_DEPS) if include_mcp else [])
-            imports = ["edge_tts", "miniaudio", "numpy", "scipy", "soundfile"] + (["mcp"] if include_mcp else [])
+            deps = list(AUDIO_PYTHON_DEPS) + (list(MCP_PYTHON_DEPS) if include_mcp else []) + list(TEST_PYTHON_DEPS)
+            imports = ["edge_tts", "miniaudio", "numpy", "scipy", "soundfile"] + (["mcp"] if include_mcp else []) + ["pytest"]
             cmd = [uv_bin, "run", "--offline", "--python", DEFAULT_PYTHON_SPEC]
             for dep in deps:
                 cmd.extend(["--with", dep])
@@ -213,7 +244,11 @@ def check_environment(
         else:
             checks["python_wheels"] = {"ok": False, "detail": "uv unavailable", "deps": list(AUDIO_PYTHON_DEPS)}
 
-    # 6. Project Remotion deps (optional)
+    # 6. Official remotion-dev/skills (optional via --skip-skills)
+    if check_skills:
+        checks["remotion_skills"] = check_remotion_skills(workspace_dir=workspace_dir)
+
+    # 7. Project Remotion deps (optional)
     if project_dir is not None:
         pkg_json = project_dir / "package.json"
         remotion_bin = project_dir / "node_modules" / ".bin" / ("remotion.cmd" if sys.platform == "win32" else "remotion")
@@ -225,14 +260,18 @@ def check_environment(
             tsc_ok, tsc_detail = probe_command([str(tsc_bin), "--noEmit"], env=env, cwd=project_dir)
         else:
             tsc_ok, tsc_detail = False, "tsc not found"
+        browser_root = project_dir / "node_modules" / ".remotion" / "chrome-headless-shell"
+        has_browser = browser_root.is_dir() and any(browser_root.rglob("*"))
+        browser_ok = has_browser if check_browser else True
         checks["remotion_project"] = {
-            "ok": has_pkg and has_remotion and has_tsc and tsc_ok,
+            "ok": has_pkg and has_remotion and has_tsc and tsc_ok and browser_ok,
             "projectDir": str(project_dir),
             "hasPackageJson": has_pkg,
             "hasRemotionBin": has_remotion,
             "hasTscBin": has_tsc,
             "tscOk": tsc_ok,
             "tscDetail": tsc_detail,
+            "hasBrowser": has_browser,
         }
 
     # 7. GPU / hardware profile info (informational)
@@ -253,12 +292,21 @@ def check_environment(
     }
 
 
+def _homebrew_noninteractive_env(env: dict[str, str]) -> dict[str, str]:
+    """Return a copy of env with Homebrew auto-update and interactive [y/n] prompts disabled."""
+    brew_env = dict(env)
+    brew_env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    brew_env.pop("HOMEBREW_ASK", None)
+    return brew_env
+
+
 def _run_install_cmd(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None, desc: str) -> None:
     print(f"[setup] {desc}: {' '.join(cmd)}", flush=True)
     proc = subprocess.run(
         cmd,
         env=env,
         cwd=str(cwd) if cwd else None,
+        stdin=subprocess.DEVNULL,
         timeout=INSTALL_TIMEOUT_SEC,
         check=False,
     )
@@ -266,11 +314,20 @@ def _run_install_cmd(cmd: list[str], *, env: dict[str, str], cwd: Path | None = 
         raise RuntimeError(f"Step failed ({desc}) with exit code {proc.returncode}")
 
 
-def install_system_tool(tool: str, env: dict[str, str]) -> None:
+def install_system_tool(
+    tool: str,
+    env: dict[str, str],
+    *,
+    apt_state: dict[str, bool] | None = None,
+) -> None:
     """Install a missing system CLI tool using the native OS package manager."""
     if tool == "uv":
         if sys.platform == "darwin" and find_executable("brew", env):
-            _run_install_cmd(["brew", "install", "uv"], env=env, desc="Install uv via Homebrew")
+            _run_install_cmd(
+                ["brew", "install", "uv"],
+                env=_homebrew_noninteractive_env(env),
+                desc="Install uv via Homebrew",
+            )
         elif sys.platform == "win32":
             _run_install_cmd(
                 ["powershell", "-ExecutionPolicy", "ByPass", "-c", "irm https://astral.sh/uv/install.ps1 | iex"],
@@ -292,10 +349,26 @@ def install_system_tool(tool: str, env: dict[str, str]) -> None:
                 f"Homebrew is required to auto-install '{tool}' on macOS. "
                 "Install Homebrew from https://brew.sh or install Node.js / ffmpeg manually."
             )
+        brew_env = _homebrew_noninteractive_env(env)
         pkg = "node" if tool in {"node", "npm"} else tool
         # Use reinstall when binary exists on disk but is broken (e.g. missing dylib)
         action = "reinstall" if find_executable(tool, env) else "install"
-        _run_install_cmd([brew, action, pkg], env=env, desc=f"Homebrew {action} {pkg}")
+        _run_install_cmd([brew, action, pkg], env=brew_env, desc=f"Homebrew {action} {pkg}")
+        if pkg == "node":
+            node_bin = find_executable("node", brew_env)
+            ok, detail = probe_command([node_bin, "--version"], env=brew_env) if node_bin else (False, "not found")
+            if not ok:
+                print(
+                    f"[setup] Homebrew 'node' probe failed ({detail}); falling back to LTS node@22",
+                    flush=True,
+                )
+                _run_install_cmd([brew, "install", "node@22"], env=brew_env, desc="Homebrew install node@22 (LTS fallback)")
+                _run_install_cmd([brew, "unlink", "node"], env=brew_env, desc="Homebrew unlink broken node")
+                _run_install_cmd(
+                    [brew, "link", "--force", "--overwrite", "node@22"],
+                    env=brew_env,
+                    desc="Homebrew link node@22",
+                )
         return
 
     if sys.platform == "win32":
@@ -331,7 +404,10 @@ def install_system_tool(tool: str, env: dict[str, str]) -> None:
             "cjk_fonts": ["fonts-noto-cjk", "fontconfig"],
         }
         pkgs = pkg_map[tool]
-        _run_install_cmd([*sudo, apt, "update"], env=env, desc="apt-get update")
+        if apt_state is None or not apt_state.get("updated"):
+            _run_install_cmd([*sudo, apt, "update"], env=env, desc="apt-get update")
+            if apt_state is not None:
+                apt_state["updated"] = True
         _run_install_cmd([*sudo, apt, "install", "-y", *pkgs], env=env, desc=f"apt-get install {' '.join(pkgs)}")
         return
     if dnf:
@@ -349,17 +425,39 @@ def install_system_tool(tool: str, env: dict[str, str]) -> None:
 
 
 def warm_python_wheels(env: dict[str, str], *, include_mcp: bool = True) -> None:
-    """Pre-download Python 3.12 + audio/DSP/MCP wheels into uv's global cache."""
+    """Pre-download Python 3.12 + audio/DSP/MCP/pytest wheels into uv's global cache."""
     uv_bin = find_executable("uv", env)
     if not uv_bin:
         raise RuntimeError("uv must be installed before warming Python wheels.")
-    deps = list(AUDIO_PYTHON_DEPS) + (list(MCP_PYTHON_DEPS) if include_mcp else [])
-    imports = ["edge_tts", "miniaudio", "numpy", "scipy", "soundfile"] + (["mcp"] if include_mcp else [])
+    deps = list(AUDIO_PYTHON_DEPS) + (list(MCP_PYTHON_DEPS) if include_mcp else []) + list(TEST_PYTHON_DEPS)
+    imports = ["edge_tts", "miniaudio", "numpy", "scipy", "soundfile"] + (["mcp"] if include_mcp else []) + ["pytest"]
     cmd = [uv_bin, "run", "--python", DEFAULT_PYTHON_SPEC]
     for dep in deps:
         cmd.extend(["--with", dep])
     cmd.extend(["python", "-c", f"import {', '.join(imports)}; print('uv_wheels_ready')"])
-    _run_install_cmd(cmd, env=env, desc="Pre-warm uv Python 3.12 + audio/DSP/MCP wheels")
+    _run_install_cmd(cmd, env=env, desc="Pre-warm uv Python 3.12 + audio/DSP/MCP/pytest wheels")
+
+
+def install_remotion_skills(
+    env: dict[str, str],
+    *,
+    workspace_dir: Path | None = None,
+    global_install: bool = True,
+) -> None:
+    """Install official remotion-dev/skills into ~/.agents/skills/ (default, -g) or workspace .agents/skills/."""
+    npx_bin = find_executable("npx", env)
+    if not npx_bin:
+        raise RuntimeError("npx not found; install Node.js >= 18 before installing remotion-dev/skills.")
+    cmd = [npx_bin, "-y", "skills", "add", "remotion-dev/skills"]
+    if global_install:
+        cmd.append("-g")
+    cmd.append("-y")
+    _run_install_cmd(
+        cmd,
+        env=env,
+        cwd=None if global_install else workspace_dir,
+        desc="Install official remotion-dev/skills" + (" (global)" if global_install else " (workspace)"),
+    )
 
 
 def setup_remotion_project(
@@ -396,37 +494,53 @@ def setup_remotion_project(
 def run_setup(args: argparse.Namespace) -> dict[str, Any]:
     """Execute check-only or full one-shot installation flow."""
     project_dir = Path(args.project_dir).expanduser().resolve() if args.project_dir else None
+    workspace_dir = (
+        Path(args.workspace_dir).expanduser().resolve()
+        if getattr(args, "workspace_dir", None)
+        else Path.cwd()
+    )
     include_mcp = not args.skip_mcp
     check_wheels = not args.skip_python_warmup
+    check_skills = not getattr(args, "skip_skills", False)
+    check_browser = not getattr(args, "skip_browser", False)
+    global_skills = not getattr(args, "local_skills", False)
 
     before = check_environment(
         project_dir=project_dir,
         include_mcp=include_mcp,
         check_python_wheels=check_wheels,
+        check_skills=check_skills,
+        check_browser=check_browser,
+        workspace_dir=workspace_dir,
     )
     if args.check_only or not args.install:
         return before
 
     env = build_search_env(project_dir)
+    apt_state: dict[str, bool] = {"updated": False}
 
     # 1. System tools
     if not before["checks"]["uv"]["ok"]:
-        install_system_tool("uv", env)
+        install_system_tool("uv", env, apt_state=apt_state)
         env = build_search_env(project_dir)
     if not before["checks"]["node"]["ok"] or not before["checks"]["npm"]["ok"]:
-        install_system_tool("node", env)
+        install_system_tool("node", env, apt_state=apt_state)
         env = build_search_env(project_dir)
     if not before["checks"]["ffmpeg"]["ok"] or not before["checks"]["ffprobe"]["ok"]:
-        install_system_tool("ffmpeg", env)
+        install_system_tool("ffmpeg", env, apt_state=apt_state)
         env = build_search_env(project_dir)
     if sys.platform.startswith("linux") and not before["checks"]["cjk_fonts"]["ok"]:
-        install_system_tool("cjk_fonts", env)
+        install_system_tool("cjk_fonts", env, apt_state=apt_state)
 
     # 2. Python wheels cache warmup
     if check_wheels and not before["checks"].get("python_wheels", {}).get("ok"):
         warm_python_wheels(env, include_mcp=include_mcp)
 
-    # 3. Remotion project npm install + Headless Chromium
+    # 3. Official remotion-dev/skills
+    if check_skills and not before["checks"].get("remotion_skills", {}).get("ok"):
+        install_remotion_skills(env, workspace_dir=workspace_dir, global_install=global_skills)
+
+    # 4. Remotion project npm install + Headless Chromium
     if project_dir is not None:
         starter_dir = discover_starter_dir(args.starter_dir)
         setup_remotion_project(
@@ -440,6 +554,9 @@ def run_setup(args: argparse.Namespace) -> dict[str, Any]:
         project_dir=project_dir,
         include_mcp=include_mcp,
         check_python_wheels=check_wheels,
+        check_skills=check_skills,
+        check_browser=check_browser,
+        workspace_dir=workspace_dir,
     )
 
 
@@ -454,7 +571,7 @@ def format_human_report(report: dict[str, Any]) -> str:
     for name, info in report["checks"].items():
         mark = "PASS" if info.get("ok") else "FAIL"
         detail = info.get("version") or info.get("detail") or (
-            f"pkg={info.get('hasPackageJson')} remotion={info.get('hasRemotionBin')} tsc={info.get('hasTscBin')} tscOk={info.get('tscOk')}"
+            f"pkg={info.get('hasPackageJson')} remotion={info.get('hasRemotionBin')} tsc={info.get('hasTscBin')} tscOk={info.get('tscOk')} browser={info.get('hasBrowser')}"
             if "hasPackageJson" in info else ""
         )
         lines.append(f"  [{mark}] {name:<18} {detail}")
@@ -469,10 +586,24 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--check-only", action="store_true", help="Diagnose dependencies without installing.")
     mode.add_argument("--install", action="store_true", help="Install missing dependencies and pre-warm caches.")
     p.add_argument("--project-dir", help="Remotion project directory to scaffold/install npm + Chromium.")
+    p.add_argument("--workspace-dir", help="Workspace root where .agents/skills/ lives (defaults to cwd).")
     p.add_argument("--starter-dir", help="Explicit path to remotion-starter template directory.")
     p.add_argument("--skip-python-warmup", action="store_true", help="Skip uv Python wheel cache pre-warming.")
     p.add_argument("--skip-browser", action="store_true", help="Skip `remotion browser ensure` Chromium download.")
     p.add_argument("--skip-mcp", action="store_true", help="Skip pre-warming the mcp Python package.")
+    p.add_argument("--skip-skills", action="store_true", help="Skip installing official remotion-dev/skills.")
+    skills_scope = p.add_mutually_exclusive_group()
+    skills_scope.add_argument(
+        "--global-skills",
+        action="store_true",
+        default=True,
+        help="Install remotion-dev/skills globally (-g) into ~/.agents/skills/ (default).",
+    )
+    skills_scope.add_argument(
+        "--local-skills",
+        action="store_true",
+        help="Install remotion-dev/skills into workspace .agents/skills/ instead of global ~/.agents/skills/.",
+    )
     p.add_argument("--json", action="store_true", help="Print JSON report to stdout.")
     p.add_argument("--report", help="Write JSON report to a file.")
     return p
@@ -490,7 +621,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         out_p = Path(args.report).expanduser().resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, out_p)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))

@@ -25,7 +25,9 @@ Use this skill to install, pre-warm, and verify **all** dependencies required to
 | **Python Runtime** | Python (via `uv`) | `>= 3.11, < 3.14` (default `3.12`) | Runs `stage_gate.py`, `voiceover_master.py`, `video_pipeline.py`, MCP server |
 | **Python Audio/DSP** | `edge-tts`, `miniaudio`, `numpy`, `scipy`, `soundfile` | `edge-tts>=7,<8`, `miniaudio>=1.60,<2`, `numpy>=2,<3`, `scipy>=1.14,<2`, `soundfile>=0.12.1,<1` | TTS synthesis, in-process C decoding, EBU R128 LUFS leveling, BGM ducking |
 | **Python MCP** | `mcp` | `>= 1.8.0, < 2` | Style Studio MCP Server (optional if using browser `stage_gate.py studio`) |
+| **Python UT Runner** | `pytest` (via `uv`) | latest | Runs the full Python unit & E2E test suite (`plugin/tests/*.py`) |
 | **Remotion Core** | `remotion`, `@remotion/cli`, `@remotion/renderer`, `react`, `react-dom`, `typescript` | Remotion `4.0.242`, React `18.3.1`, TS `^5.7.2` | 1080p video composition, bundling, GPU/CPU rendering |
+| **Agent Skills** | `remotion-dev/skills` (`npx -y skills add remotion-dev/skills -g -y`) | Official 14 Remotion skills (`remotion-best-practices`, `remotion-markup`, `remotion-render`, etc.) | Teaches coding agents idiomatic Remotion React/animation/render best practices (installed globally by default) |
 | **Browser Runtime** | Chrome Headless Shell | Managed by `remotion browser ensure` | Headless Chromium engine used by Remotion renderer |
 | **Optional Cloud TTS** | Env vars | Edge TTS needs no key; OpenAI/CosyVoice: `TTS_API_BASE` + `TTS_API_KEY`; Azure: `AZURE_SPEECH_KEY` + `AZURE_SPEECH_REGION` | Only required when switching off default Edge TTS |
 
@@ -52,9 +54,19 @@ Use this skill to install, pre-warm, and verify **all** dependencies required to
      This automatically:
      1. Installs missing `uv`, `node`/`npm`, `ffmpeg`/`ffprobe` (via Homebrew on macOS, `apt`/`dnf` on Linux, `winget` on Windows).
      2. Installs CJK fonts on Linux if `fc-list :lang=zh` returns empty.
-     3. Pre-warms `uv`'s Python 3.12 + `edge-tts`/`miniaudio`/`numpy`/`scipy`/`soundfile`/`mcp` cache so first TTS/video run starts in < 1s.
-     4. Copies `remotion-starter` into `--project-dir` (if `package.json` does not exist yet), runs `npm install`, and runs `remotion browser ensure` to pre-download Chrome Headless Shell.
-     5. Runs final verification (`tsc --noEmit`, binary health checks, and prints a structured readiness table).
+     3. Pre-warms `uv`'s Python 3.12 + `edge-tts`/`miniaudio`/`numpy`/`scipy`/`soundfile`/`mcp`/`pytest` cache so both production scripts and UT runs start in < 1s.
+     4. Installs official **`remotion-dev/skills`** globally (`npx -y skills add remotion-dev/skills -g -y`) into `~/.agents/skills/` by default (14 Remotion skills including `remotion-best-practices`, `remotion-markup`, `remotion-render`), keeping project git repositories clean. Pass `--local-skills` to install into workspace `.agents/skills/` instead.
+     5. Copies `remotion-starter` into `--project-dir` (if `package.json` does not exist yet), runs `npm install`, and runs `remotion browser ensure` to pre-download Chrome Headless Shell.
+     6. Runs final verification (`tsc --noEmit`, binary health checks, and prints a structured readiness table).
+
+4. **Run Unit & Integration Tests (Optional Verification)** — once `uv` + `node` + `remotion-starter` are ready:
+   ```bash
+   # Python UT & E2E suite (runs directly via uv with pinned mcp<2)
+   uv run --python 3.12 --with pytest --with 'edge-tts>=7,<8' --with 'miniaudio>=1.60,<2' --with 'numpy>=2,<3' --with 'scipy>=1.14,<2' --with 'soundfile>=0.12.1,<1' --with 'mcp>=1.8.0,<2' pytest plugin/tests/ -q
+
+   # Node.js / Remotion UT suite
+   node --test plugin/tests/*.mjs
+   ```
 
 ## Common Flags
 
@@ -63,15 +75,19 @@ Use this skill to install, pre-warm, and verify **all** dependencies required to
 | `--check-only` | Diagnose environment without installing anything (exits `0` if ready, `1` if missing items). |
 | `--install` | Automatically install missing system tools, warm Python caches, install npm deps, and download Chromium. |
 | `--project-dir <DIR>` | Remotion project directory to initialize (if empty) and install `node_modules` + Chromium into. |
+| `--workspace-dir <DIR>` | Workspace root where `.agents/skills/` lives (defaults to current working directory). |
 | `--starter-dir <DIR>` | Optional override path to `remotion-starter` template (auto-discovered inside `tech-video-studio` plugin). |
 | `--skip-python-warmup` | Skip `uv` Python wheel pre-warming (useful if doing Node/Remotion-only rendering). |
 | `--skip-browser` | Skip `remotion browser ensure` Chromium pre-download. |
 | `--skip-mcp` | Skip pre-warming the `mcp` package (useful on CLI-only hosts like Codex). |
+| `--skip-skills` | Skip installing official `remotion-dev/skills`. |
+| `--global-skills` | Install `remotion-dev/skills` globally (`-g`) into `~/.agents/skills/` (**default**). |
+| `--local-skills` | Install `remotion-dev/skills` into workspace `.agents/skills/` instead of `~/.agents/skills/`. |
 | `--report <PATH>` | Write machine-readable JSON diagnostic report to `<PATH>`. |
 
 ## Troubleshooting
 
-- **macOS `node` fails with `dyld: Library not loaded: libsimdjson`**: Homebrew upgraded a shared library without relinking `node`. Run `brew reinstall node` (or use `nvm`/`fnm` LTS Node). The setup script detects broken `node` binaries by executing `node --version` rather than only checking file existence.
+- **macOS `node` fails with `dyld: Library not loaded` or `Symbol not found` (`simdjson` / `simdutf`)**: Homebrew's latest `node` formula occasionally breaks ABI against local shared libs. The setup script detects broken `node` binaries via `node --version`, disables Homebrew interactive `[y/n]` prompts (`HOMEBREW_ASK`) and auto-update, and automatically falls back to installing and linking LTS **`node@22`**.
 - **China mainland / corporate proxy slow downloads**:
   - `uv`: `export UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"`
   - `npm`: `npm config set registry https://registry.npmmirror.com`

@@ -596,7 +596,7 @@ def test_remotion_starter_tsc_no_emit(tmp_path: Path) -> None:
         pytest.skip(f"Reference node_modules/tsc not found at {REMOTION_NODE_REF} or PATH")
 
     proj = tmp_path / "remotion-starter"
-    shutil.copytree(STARTER_DIR, proj)
+    shutil.copytree(STARTER_DIR, proj, ignore=shutil.ignore_patterns("node_modules"))
     os.symlink(node_ref / "node_modules", proj / "node_modules")
     if (node_ref / "bin").is_dir():
         os.symlink(node_ref / "bin", proj / "bin")

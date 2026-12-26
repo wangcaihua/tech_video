@@ -413,7 +413,10 @@ describe('ShellHUD component', () => {
       ),
     );
     assert.ok(!cutHtml.includes('translateX('), `Explicit cut must not get ShellHUD slide translateX: ${cutHtml}`);
-    assert.ok(!cutHtml.includes('opacity:0'), `Explicit cut must not get ShellHUD fade opacity:0 at frame 0: ${cutHtml}`);
+    assert.ok(
+      cutHtml.includes('opacity:1"><div>CutStage</div>'),
+      `Explicit cut stage wrapper must have opacity:1 at frame 0: ${cutHtml}`,
+    );
   });
 
   it('[R-16] guards fps <= 0, missing segments, and missing chaptersMeta in ShellHUD', () => {

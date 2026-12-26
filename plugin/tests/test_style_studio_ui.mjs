@@ -617,6 +617,7 @@ test('CR-06: persistCustomStyle & deleteCustomStyle throw on MCP/HTTP failure wi
   const { api: apiHttp, localStorage: lsHttp } = loadAppContext({
     fetchMock: async () => ({ ok: false, status: 500 }),
   });
+  await apiHttp.initStoragePromise;
   apiHttp.hasLocalApi = true;
   await assert.rejects(
     () => apiHttp.persistCustomStyle({ name: 'http-fail', dimensions: apiHttp.PRESETS[0].dimensions }),
@@ -1319,6 +1320,7 @@ test('R-28: HTTP error JSON parsing, execCommand try/catch, and disabled buttons
       return { ok: false, status: 404, json: async () => ({}) };
     },
   });
+  await apiHttp.initStoragePromise;
   apiHttp.hasLocalApi = true;
 
   await assert.rejects(

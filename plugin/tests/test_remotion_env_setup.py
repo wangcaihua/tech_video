@@ -79,7 +79,15 @@ def test_run_setup_install_orchestrates_missing_tools_warmup_and_project(
     calls: list[tuple[str, Any]] = []
     state = {"installed": False}
 
-    def fake_check(*, project_dir: Path | None = None, include_mcp: bool = True, check_python_wheels: bool = True) -> dict[str, Any]:
+    def fake_check(
+        *,
+        project_dir: Path | None = None,
+        include_mcp: bool = True,
+        check_python_wheels: bool = True,
+        check_skills: bool = True,
+        check_browser: bool = True,
+        workspace_dir: Path | None = None,
+    ) -> dict[str, Any]:
         if not state["installed"]:
             return {
                 "ready": False,
@@ -93,6 +101,7 @@ def test_run_setup_install_orchestrates_missing_tools_warmup_and_project(
                     "ffprobe": {"ok": False, "path": None, "version": "not found"},
                     "cjk_fonts": {"ok": True, "detail": "macOS"},
                     "python_wheels": {"ok": False, "detail": "not warmed"},
+                    "remotion_skills": {"ok": False, "detail": "missing"},
                     "remotion_project": {"ok": False, "hasPackageJson": False, "hasRemotionBin": False, "hasTscBin": False},
                 },
             }
@@ -112,11 +121,19 @@ def test_run_setup_install_orchestrates_missing_tools_warmup_and_project(
             },
         }
 
-    def fake_install_tool(tool: str, env: dict[str, str]) -> None:
+    def fake_install_tool(tool: str, env: dict[str, str], *, apt_state: dict[str, bool] | None = None) -> None:
         calls.append(("install_tool", tool))
 
     def fake_warm(env: dict[str, str], *, include_mcp: bool = True) -> None:
         calls.append(("warm_python", include_mcp))
+
+    def fake_skills(
+        env: dict[str, str],
+        *,
+        workspace_dir: Path | None = None,
+        global_install: bool = False,
+    ) -> None:
+        calls.append(("install_skills", str(workspace_dir) if workspace_dir else None))
 
     def fake_proj(project_dir: Path, *, env: dict[str, str], starter_dir: Path | None = None, skip_browser: bool = False) -> None:
         calls.append(("setup_project", str(project_dir), starter_dir is not None, skip_browser))
@@ -125,6 +142,7 @@ def test_run_setup_install_orchestrates_missing_tools_warmup_and_project(
     monkeypatch.setattr(mod, "check_environment", fake_check)
     monkeypatch.setattr(mod, "install_system_tool", fake_install_tool)
     monkeypatch.setattr(mod, "warm_python_wheels", fake_warm)
+    monkeypatch.setattr(mod, "install_remotion_skills", fake_skills)
     monkeypatch.setattr(mod, "setup_remotion_project", fake_proj)
 
     report_file = tmp_path / "env_report.json"
@@ -135,6 +153,7 @@ def test_run_setup_install_orchestrates_missing_tools_warmup_and_project(
         ("install_tool", "node"),
         ("install_tool", "ffmpeg"),
         ("warm_python", True),
+        ("install_skills", str(Path.cwd().resolve())),
         ("setup_project", str(proj.resolve()), True, False),
     ]
     saved = json.loads(report_file.read_text("utf-8"))
@@ -295,7 +314,9 @@ def test_check_environment_runs_tsc_noemit_when_tsc_bin_exists(
     monkeypatch.setattr(mod, "probe_command", fake_probe)
     monkeypatch.setattr(mod, "check_cjk_fonts", lambda env: {"ok": True, "detail": "ok"})
 
-    report = mod.check_environment(project_dir=proj, include_mcp=False, check_python_wheels=True)
+    report = mod.check_environment(
+        project_dir=proj, include_mcp=False, check_python_wheels=True, check_browser=False
+    )
     assert any("--noEmit" in c for c in probed_cmds), f"Expected tsc --noEmit probe, got {probed_cmds}"
     assert report["checks"]["remotion_project"]["tscOk"] is True
     assert report["checks"]["remotion_project"]["ok"] is True
@@ -443,9 +464,10 @@ def test_install_system_tool_uv_macos_and_windows(monkeypatch: pytest.MonkeyPatc
 
     # macOS brew install (new) and reinstall (broken existing binary)
     monkeypatch.setattr(mod.sys, "platform", "darwin")
+    monkeypatch.setattr(mod, "probe_command", lambda cmd, **kw: (True, "v22.10.0"))
     monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "/opt/homebrew/bin/brew" if name == "brew" else None)
     mod.install_system_tool("node", {})
-    assert executed[-1] == ["/opt/homebrew/bin/brew", "install", "node"]
+    assert ["/opt/homebrew/bin/brew", "install", "node"] in executed
 
     monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/opt/homebrew/bin/{name}")
     mod.install_system_tool("node", {})
@@ -481,9 +503,11 @@ def test_warm_python_wheels_and_run_install_cmd(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
     mod.warm_python_wheels({}, include_mcp=True)
     assert any("mcp" in arg for arg in executed[-1])
+    assert "pytest" in executed[-1]
 
     mod.warm_python_wheels({}, include_mcp=False)
     assert not any("mcp" in arg for arg in executed[-1])
+    assert "pytest" in executed[-1]
 
 
 def test_run_install_cmd_success_and_failure() -> None:
@@ -574,3 +598,136 @@ def test_cli_e2e_check_only_json_and_report(tmp_path: Path) -> None:
     assert "hardware" in stdout_data and "checks" in stdout_data
     for key in ("uv", "node", "npm", "ffmpeg", "ffprobe", "cjk_fonts"):
         assert key in stdout_data["checks"]
+
+
+def test_check_remotion_skills_detects_installed_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_setup_mod()
+    ws = tmp_path / "ws"
+    fake_home = tmp_path / "home"
+    ws.mkdir()
+    fake_home.mkdir()
+    monkeypatch.chdir(ws)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+
+    missing = mod.check_remotion_skills(workspace_dir=ws)
+    assert missing["ok"] is False
+    assert "remotion-dev/skills" in missing["detail"]
+
+    skill_md = ws / ".agents" / "skills" / "remotion-best-practices" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("---\nname: remotion-best-practices\n---\n", encoding="utf-8")
+
+    present = mod.check_remotion_skills(workspace_dir=ws)
+    assert present["ok"] is True
+    assert str(skill_md.parent) == present["path"]
+
+
+def test_install_remotion_skills_invokes_npx_and_handles_missing_npx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_setup_mod()
+    ran: list[tuple[list[str], Path | None]] = []
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: None)
+    with pytest.raises(RuntimeError, match="npx not found"):
+        mod.install_remotion_skills({}, workspace_dir=tmp_path)
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "/fake/bin/npx" if name == "npx" else None)
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, *, env, cwd=None, desc: ran.append((cmd, cwd)))
+    # Default is global (-g)
+    mod.install_remotion_skills({}, workspace_dir=tmp_path)
+    assert ran[-1] == (["/fake/bin/npx", "-y", "skills", "add", "remotion-dev/skills", "-g", "-y"], None)
+    # Local workspace mode (global_install=False)
+    mod.install_remotion_skills({}, workspace_dir=tmp_path, global_install=False)
+    assert ran[-1] == (["/fake/bin/npx", "-y", "skills", "add", "remotion-dev/skills", "-y"], tmp_path)
+
+
+def test_homebrew_env_disables_ask_and_auto_update_and_falls_back_to_node22(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_setup_mod()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_find(name: str, env: dict[str, str], project_dir: Path | None = None) -> str | None:
+        if name == "brew":
+            return "/opt/homebrew/bin/brew"
+        if name == "node":
+            return "/opt/homebrew/bin/node"
+        return None
+
+    def fake_run(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None, desc: str) -> None:
+        calls.append((cmd, dict(env)))
+
+    monkeypatch.setattr(mod, "find_executable", fake_find)
+    monkeypatch.setattr(mod, "_run_install_cmd", fake_run)
+    # Simulate node v26 still crashing with dyld error after brew reinstall node
+    monkeypatch.setattr(mod, "probe_command", lambda cmd, **kw: (False, "dyld: Symbol not found: __ZN7simdutf"))
+
+    mod.install_system_tool("node", {"PATH": "/opt/homebrew/bin", "HOMEBREW_ASK": "1"})
+
+    assert calls[0][0] == ["/opt/homebrew/bin/brew", "reinstall", "node"]
+    assert calls[0][1].get("HOMEBREW_NO_AUTO_UPDATE") == "1"
+    assert "HOMEBREW_ASK" not in calls[0][1]
+    assert [c[0] for c in calls[1:]] == [
+        ["/opt/homebrew/bin/brew", "install", "node@22"],
+        ["/opt/homebrew/bin/brew", "unlink", "node"],
+        ["/opt/homebrew/bin/brew", "link", "--force", "--overwrite", "node@22"],
+    ]
+
+
+def test_check_environment_verifies_chrome_headless_shell_and_respects_skip_browser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_setup_mod()
+    proj = tmp_path / "demo"
+    bin_dir = proj / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    (proj / "package.json").write_text("{}", encoding="utf-8")
+    (bin_dir / ("remotion.cmd" if sys.platform == "win32" else "remotion")).write_text("", encoding="utf-8")
+    (bin_dir / ("tsc.cmd" if sys.platform == "win32" else "tsc")).write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/fake/{name}")
+    monkeypatch.setattr(mod, "probe_command", lambda cmd, **kw: (True, "v22.24.0"))
+    monkeypatch.setattr(mod, "check_cjk_fonts", lambda env: {"ok": True, "detail": "ok"})
+    monkeypatch.setattr(mod, "check_remotion_skills", lambda workspace_dir=None: {"ok": True, "detail": "ok"})
+
+    r_missing = mod.check_environment(project_dir=proj, check_python_wheels=False, check_browser=True)
+    assert r_missing["checks"]["remotion_project"]["hasBrowser"] is False
+    assert r_missing["checks"]["remotion_project"]["ok"] is False
+
+    r_skipped = mod.check_environment(project_dir=proj, check_python_wheels=False, check_browser=False)
+    assert r_skipped["checks"]["remotion_project"]["ok"] is True
+
+    browser_dir = proj / "node_modules" / ".remotion" / "chrome-headless-shell" / "mac-arm64"
+    browser_dir.mkdir(parents=True)
+    (browser_dir / "chrome-headless-shell").write_text("bin", encoding="utf-8")
+
+    r_present = mod.check_environment(project_dir=proj, check_python_wheels=False, check_browser=True)
+    assert r_present["checks"]["remotion_project"]["hasBrowser"] is True
+    assert r_present["checks"]["remotion_project"]["ok"] is True
+
+
+def test_install_remotion_skills_global_flag_and_linux_single_apt_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_setup_mod()
+    ran: list[list[str]] = []
+
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/usr/bin/{name}")
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, *, env, cwd=None, desc: ran.append(cmd))
+
+    mod.install_remotion_skills({}, workspace_dir=tmp_path, global_install=True)
+    assert ran[-1] == ["/usr/bin/npx", "-y", "skills", "add", "remotion-dev/skills", "-g", "-y"]
+
+    # Linux apt-get update should only run once when apt_state is shared
+    ran.clear()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0, raising=False)
+    apt_state = {"updated": False}
+    mod.install_system_tool("node", {}, apt_state=apt_state)
+    mod.install_system_tool("ffmpeg", {}, apt_state=apt_state)
+    apt_updates = [c for c in ran if c[-1] == "update"]
+    assert len(apt_updates) == 1
