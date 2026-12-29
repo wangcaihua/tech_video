@@ -1192,6 +1192,14 @@ def _run_concurrent_pipeline(
     }
 
     async def _producer() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        # Avoid remotion bundle copyDir ENOENT race on transient .tmp.wav files when audio_dir is inside project_dir/public
+        try:
+            if not args.skip_bundle and seg_dir.resolve().is_relative_to((project_dir / "public").resolve()):
+                await asyncio.to_thread(bundle_ready.wait)
+                if bundle_info["error"] or abort_event.is_set():
+                    raise RuntimeError(f"Aborted audio producer early: {_first_abort_reason()}")
+        except OSError:
+            pass
         sem = asyncio.Semaphore(max(1, args.tts_concurrency))
         provider_cache: dict[str, vm.TTSProvider] = {}
         shots_out: list[dict[str, Any]] = []

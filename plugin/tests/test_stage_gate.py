@@ -2934,3 +2934,44 @@ def test_stage_gate_has_no_unused_shutil_or_subprocess_imports() -> None:
     sg = _load_stage_gate()
     assert not hasattr(sg, "shutil")
     assert not hasattr(sg, "subprocess")
+
+
+def test_timeline_sequence_rejects_missing_from_to_label_and_unknown_actor(tmp_path: Path) -> None:
+    """Gate 2 must reject timeline-sequence steps missing from/to/label or referencing unknown actors."""
+    sb = {
+        "title": "Bad Sequence Test",
+        "chapters": [{"id": "ch1", "index": 1, "title": "Ch1"}],
+        "shots": [
+            {
+                "id": "shot-01",
+                "index": 1,
+                "chapterId": "ch1",
+                "title": "Bad Timeline Sequence",
+                "narrativeRole": "hook",
+                "template": "timeline-sequence",
+                "templateProps": {
+                    "actors": ["Client", "Server"],
+                    "steps": [
+                        {"title": "Wrong schema", "detail": "Missing from/to/label"},
+                        {"from": "Client", "to": "GhostActor", "label": "Unknown target"},
+                    ],
+                },
+                "segments": [
+                    {"text": "第一句讲解。", "focus": 0},
+                    {"text": "第二句讲解。", "focus": 1},
+                ],
+            }
+        ],
+    }
+    sb_path = tmp_path / "storyboard.json"
+    out_path = tmp_path / "gate_stage2.json"
+    sb_path.write_text(json.dumps(sb, ensure_ascii=False), encoding="utf-8")
+
+    sg = _load_stage_gate()
+    with pytest.raises(SystemExit) as exc_info:
+        sg.main(["storyboard", "--input", str(sb_path), "--require-templates", "--output", str(out_path)])
+    assert exc_info.value.code == 1
+    rep = json.loads(out_path.read_text(encoding="utf-8"))
+    issues = {e["issue"] for e in rep["errors"]}
+    assert "timeline_sequence_invalid_step" in issues
+    assert "timeline_sequence_unknown_actor" in issues

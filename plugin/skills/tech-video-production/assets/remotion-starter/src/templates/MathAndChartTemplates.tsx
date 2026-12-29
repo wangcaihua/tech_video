@@ -341,17 +341,17 @@ export const DataChartTemplate: React.FC<TemplateComponentProps> = ({shot, chapt
                 strokeDasharray="10 6"
               />
               <rect
-                x={padL + plotW - 230}
+                x={padL + 12}
                 y={yToPx(refLine.value) - 32}
-                width={226}
+                width={236}
                 height={26}
                 rx={7}
-                fill={`${refLine.color ?? palette.accentAmber}26`}
+                fill={palette.bgPanel}
                 stroke={refLine.color ?? palette.accentAmber}
-                strokeWidth={1}
+                strokeWidth={1.5}
               />
               <text
-                x={padL + plotW - 117}
+                x={padL + 130}
                 y={yToPx(refLine.value) - 14}
                 textAnchor="middle"
                 fill={refLine.color ?? palette.accentAmber}
@@ -450,14 +450,21 @@ export const DataChartTemplate: React.FC<TemplateComponentProps> = ({shot, chapt
             const annText = typeof ann?.text === 'string' ? ann.text : '';
             if (!s || !annText || typeof ann.index !== 'number' || ann.index < 0 || ann.index >= vals.length) return null;
             const ax = xCenter(ann.index);
-            const ay = yToPx(vals[ann.index]);
+            const anchorVal =
+              chartType === 'bar'
+                ? Math.max(...series.map((sr) => (Array.isArray(sr.values) && Number.isFinite(sr.values[ann.index]) ? sr.values[ann.index] : -Infinity)))
+                : vals[ann.index];
+            const ay = yToPx(Number.isFinite(anchorVal) ? anchorVal : vals[ann.index]);
             const pop = clampedSpring(frame - 14 - ai * 6, fps, palette.springConfig);
             const boxW = Math.max(150, Math.min(340, annText.length * 14 + 34));
             const bx = Math.max(padL + 8, Math.min(padL + plotW - boxW - 8, ax - boxW / 2));
-            const by = Math.max(12, ay - 66);
+            const by = Math.max(6, ay - 76);
+            const leaderY2 = Math.max(by + 30, ay - 30);
             return (
               <g key={ai} opacity={pop}>
-                <line x1={ax} y1={by + 30} x2={ax} y2={ay - 10} stroke={accent} strokeWidth={1.8} strokeDasharray="4 4" />
+                {leaderY2 > by + 32 ? (
+                  <line x1={ax} y1={by + 30} x2={ax} y2={leaderY2} stroke={accent} strokeWidth={1.8} strokeDasharray="4 4" />
+                ) : null}
                 <rect x={bx} y={by} width={boxW} height={30} rx={palette.decarded ? 0 : Math.min(8, palette.cardRadius)} fill={palette.bgSubtitle} stroke={accent} strokeWidth={palette.cardBorderWidth} />
                 <text x={bx + boxW / 2} y={by + 20} textAnchor="middle" fill={palette.textSubtitle} fontSize={14} fontWeight={700} fontFamily={FONTS.sans}>
                   {annText}

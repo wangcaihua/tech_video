@@ -288,6 +288,40 @@ def _validate_shot_template(
                                 "detail": f"Duplicate architecture-flow node id '{nid}'",
                             })
                         seen_node_ids.add(nid)
+            if tpl == "timeline-sequence":
+                actors_list = tprops.get("actors")
+                steps_list = tprops.get("steps")
+                actor_names = (
+                    {str(a) for a in actors_list if isinstance(a, str) and a.strip()}
+                    if isinstance(actors_list, list)
+                    else set()
+                )
+                if isinstance(steps_list, list):
+                    for st_idx, st_obj in enumerate(steps_list):
+                        if not isinstance(st_obj, dict):
+                            errors.append({
+                                "scope": f"{sid}#step{st_idx:02d}",
+                                "issue": "timeline_sequence_invalid_step",
+                                "detail": f"timeline-sequence step[{st_idx}] must be an object with 'from', 'to', 'label'",
+                            })
+                            continue
+                        for req_field in ("from", "to", "label"):
+                            val = st_obj.get(req_field)
+                            if not isinstance(val, str) or not val.strip():
+                                errors.append({
+                                    "scope": f"{sid}#step{st_idx:02d}",
+                                    "issue": "timeline_sequence_invalid_step",
+                                    "detail": f"timeline-sequence step[{st_idx}] missing non-empty '{req_field}' (required: from, to, label)",
+                                })
+                        if actor_names:
+                            for ep in ("from", "to"):
+                                val = st_obj.get(ep)
+                                if isinstance(val, str) and val.strip() and val not in actor_names:
+                                    errors.append({
+                                        "scope": f"{sid}#step{st_idx:02d}",
+                                        "issue": "timeline_sequence_unknown_actor",
+                                        "detail": f"timeline-sequence step[{st_idx}].{ep}='{val}' not found in actors {sorted(actor_names)}",
+                                    })
     return str(tpl)
 
 

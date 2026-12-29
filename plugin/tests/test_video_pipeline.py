@@ -2126,3 +2126,68 @@ def test_r31_concurrent_persistent_worker_e2e_success_and_abort(
         vp.cmd_concurrent(args_abort)
     assert abort_created >= 1
     assert abort_closed == abort_created
+
+
+def test_concurrent_producer_waits_for_bundle_when_audio_dir_inside_public(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When audio_dir is under project_dir/public and skip_bundle=False, producer waits for bundle_ready to prevent ENOENT copyDir races."""
+    proj = tmp_path / "proj"
+    (proj / "public" / "audio").mkdir(parents=True)
+    sb_path = proj / "storyboard.json"
+    sb_path.write_text(
+        json.dumps(
+            {
+                "title": "Race Guard Test",
+                "fps": 30,
+                "chapters": [{"id": "ch1", "index": 1, "title": "Ch1"}],
+                "shots": [
+                    {
+                        "id": "shot-01",
+                        "index": 1,
+                        "chapterId": "ch1",
+                        "title": "Shot 1",
+                        "segments": ["测试音频与打包并发防竞态。"],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[str] = []
+
+    def fake_subprocess_run(cmd: list[str], **kwargs: Any) -> Any:
+        if "bundle" in cmd:
+            time.sleep(0.15)
+            out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+            events.append("bundle_done")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    async def fake_ensure_raw(**kwargs: Any) -> tuple[bool, Any]:
+        events.append("audio_start")
+        raise RuntimeError("stop_after_order_check")
+
+    monkeypatch.setattr(vp.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(vp, "find_remotion_cmd", lambda p, e: ["remotion"])
+    monkeypatch.setattr(vp.pc, "find_bin", lambda name, **kw: f"/usr/bin/{name}")
+    monkeypatch.setattr(vp.vm, "ensure_raw_tts_with_pcm", fake_ensure_raw)
+
+    args = vp.build_parser().parse_args([
+        "concurrent",
+        "--project-dir", str(proj),
+        "--manifest", str(sb_path),
+        "--audio-dir", str(proj / "public" / "audio"),
+        "--cache-dir", str(proj / "out" / ".cache"),
+        "--output", str(proj / "out" / "out.mp4"),
+        "--report", str(proj / "out" / "report.json"),
+        "--no-persistent-browser",
+    ])
+    with pytest.raises(RuntimeError, match="stop_after_order_check"):
+        vp.cmd_concurrent(args)
+
+    assert events == ["bundle_done", "audio_start"], f"Expected bundle_done before audio_start, got {events}"
