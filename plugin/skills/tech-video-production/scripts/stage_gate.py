@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.11,<3.14"
-# dependencies = []
-# ///
 """Deterministic Stage-Gate Validator for the Explainer & Course Video Production Pipeline.
 
 Enforces strict file-format contracts and automated quality gates before each stage hands

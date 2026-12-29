@@ -763,16 +763,17 @@ def test_render_worker_mjs_syntax_and_signal_handlers() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P2-18: PEP 723 dependencies have upper bounds
+# P2-18: plugin/pyproject.toml runtime dependencies have upper bounds
 # ---------------------------------------------------------------------------
 
 
-def test_pep723_dependencies_have_upper_bounds() -> None:
-    src = (SCRIPTS_DIR / "video_pipeline.py").read_text("utf-8")
-    m = re.search(r"# dependencies = \[(.*?)\n# \]", src, re.S)
-    assert m is not None, "PEP 723 dependencies block not found"
+def test_plugin_pyproject_dependencies_have_upper_bounds() -> None:
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    src = pyproject.read_text("utf-8")
+    m = re.search(r"dependencies = \[(.*?)\n\]", src, re.S)
+    assert m is not None, "dependencies block not found in plugin/pyproject.toml"
     deps = re.findall(r'"([^"]+)"', m.group(1))
-    assert len(deps) >= 5
+    assert len(deps) >= 6
     for dep in deps:
         assert "<" in dep, f"Dependency missing upper bound: {dep}"
 

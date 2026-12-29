@@ -107,13 +107,15 @@ def test_lazy_imports_do_not_load_edge_tts_or_scipy_signal_at_import() -> None:
     assert out == "", f"Heavy modules eagerly imported at top-level: {out}"
 
 
-def test_pep723_dependencies_have_upper_bounds() -> None:
-    src = Path(vm.__file__).read_text("utf-8")
-    header = src.split("# ///")[1]
-    dep_lines = [line.strip() for line in header.splitlines() if ">=" in line]
-    assert len(dep_lines) >= 5
-    for line in dep_lines:
-        assert "<" in line, f"Dependency missing upper bound: {line}"
+def test_plugin_pyproject_dependencies_have_upper_bounds() -> None:
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text("utf-8"))
+    deps = data["project"]["dependencies"]
+    assert len(deps) >= 6
+    for dep in deps:
+        assert "<" in dep, f"Dependency missing upper bound: {dep}"
 
 
 def test_no_legacy_tts_voiceover_mastering_name_in_script() -> None:

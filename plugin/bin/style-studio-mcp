@@ -8,7 +8,20 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-if [[ -n "${STYLE_STUDIO_PYTHON:-}" ]]; then
-  exec uv run --python "$STYLE_STUDIO_PYTHON" --script "$PLUGIN_ROOT/mcp/style_studio_server.py" "$@"
+if [[ -z "${UV_PROJECT_ENVIRONMENT:-}" ]]; then
+  DATA_DIR=""
+  args=("$@")
+  for ((i=0; i<${#args[@]}; i++)); do
+    if [[ "${args[$i]}" == "--data-dir" && $((i+1)) -lt ${#args[@]} ]]; then
+      DATA_DIR="${args[$((i+1))]}"
+      break
+    fi
+  done
+  if [[ -n "$DATA_DIR" ]]; then
+    export UV_PROJECT_ENVIRONMENT="$DATA_DIR/venv"
+  fi
 fi
-exec uv run --script "$PLUGIN_ROOT/mcp/style_studio_server.py" "$@"
+if [[ -n "${STYLE_STUDIO_PYTHON:-}" ]]; then
+  exec uv run --project "$PLUGIN_ROOT" --no-dev --frozen --python "$STYLE_STUDIO_PYTHON" python "$PLUGIN_ROOT/mcp/style_studio_server.py" "$@"
+fi
+exec uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$PLUGIN_ROOT/mcp/style_studio_server.py" "$@"

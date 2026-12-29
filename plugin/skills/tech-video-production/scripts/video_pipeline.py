@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.11,<3.14"
-# dependencies = [
-#   "edge-tts>=7.0.0,<8",
-#   "miniaudio>=1.60,<2",
-#   "numpy>=2.0.0,<3",
-#   "scipy>=1.14.0,<2",
-#   "soundfile>=0.12.1,<1",
-# ]
-# ///
 """Unified Video & Full Concurrent Course Production CLI (tech-video-production).
 
 Directly reuses `voiceover_master.py` (co-located in `scripts/`) for all TTS synthesis,

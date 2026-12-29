@@ -23,8 +23,9 @@
 项目包含完整的 Python（`pytest`）和 Node.js（`node:test`）测试，位于 `plugin/tests/`：
 
 ```bash
-# 运行全部 Python 测试（门禁、音频母带、并发管线、MCP 服务、环境脚本、文档一致性）
-uv run --python 3.12 --with pytest --with 'edge-tts>=7,<8' --with 'miniaudio>=1.60,<2' --with 'numpy>=2,<3' --with 'scipy>=1.14,<2' --with 'soundfile>=0.12.1,<1' --with 'mcp>=1.8.0,<2' pytest plugin/tests/
+# 同步依赖并运行全部 Python 测试（门禁、音频母带、并发管线、MCP 服务、环境脚本、文档一致性）
+uv sync --project plugin
+uv run --project plugin pytest plugin/tests/
 
 # 运行全部 Node.js / Remotion 测试（需先在 remotion-starter 安装依赖）
 (cd plugin/skills/tech-video-production/assets/remotion-starter && npm install)

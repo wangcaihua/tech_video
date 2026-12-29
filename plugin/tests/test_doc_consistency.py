@@ -98,7 +98,8 @@ def test_no_internal_leaks_or_stale_skill_paths_in_docs_and_agents() -> None:
 def test_open_source_repo_root_files_present() -> None:
     license_file = REPO_ROOT / "LICENSE"
     gitattributes_file = REPO_ROOT / ".gitattributes"
-    pyproject_file = REPO_ROOT / "pyproject.toml"
+    pyproject_file = PLUGIN_ROOT / "pyproject.toml"
+    uv_lock_file = PLUGIN_ROOT / "uv.lock"
 
     assert license_file.is_file(), "Missing root LICENSE file"
     assert "MIT License" in license_file.read_text("utf-8")
@@ -106,7 +107,8 @@ def test_open_source_repo_root_files_present() -> None:
     assert gitattributes_file.is_file(), "Missing root .gitattributes file"
     assert "assets/*.mp4 filter=lfs diff=lfs merge=lfs -text" in gitattributes_file.read_text("utf-8")
 
-    assert pyproject_file.is_file(), "Missing root pyproject.toml file"
+    assert pyproject_file.is_file(), "Missing plugin/pyproject.toml file"
+    assert uv_lock_file.is_file(), "Missing plugin/uv.lock file"
     pyproject_text = pyproject_file.read_text("utf-8")
     assert "[dependency-groups]" in pyproject_text
     assert 'requires-python = ">=3.11,<3.14"' in pyproject_text

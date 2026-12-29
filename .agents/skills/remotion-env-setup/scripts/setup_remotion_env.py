@@ -38,6 +38,22 @@ PROBE_TIMEOUT_SEC = 20
 INSTALL_TIMEOUT_SEC = 600
 
 
+def discover_plugin_project_dir(workspace_dir: Path | None = None) -> Path | None:
+    """Locate the plugin directory containing pyproject.toml (+ uv.lock)."""
+    here = Path(__file__).resolve()
+    candidates: list[Path] = []
+    if workspace_dir is not None:
+        candidates.append(workspace_dir.expanduser().resolve() / "plugin")
+    if len(here.parents) > 4:
+        candidates.append(here.parents[4] / "plugin")
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3])
+    for cand in candidates:
+        if (cand / "pyproject.toml").is_file():
+            return cand
+    return None
+
+
 def discover_starter_dir(explicit: str | None = None) -> Path | None:
     """Locate assets/remotion-starter relative to this skill or an explicit override."""
     if explicit:
@@ -226,21 +242,44 @@ def check_environment(
     # 4. CJK fonts
     checks["cjk_fonts"] = check_cjk_fonts(env)
 
-    # 5. Python audio/DSP/MCP wheels via uv cache (offline probe when --check-only)
+    # 5. Python audio/DSP/MCP wheels via uv project (preferred) or uv cache fallback
     if check_python_wheels:
         if checks["uv"]["ok"]:
-            deps = list(AUDIO_PYTHON_DEPS) + (list(MCP_PYTHON_DEPS) if include_mcp else []) + list(TEST_PYTHON_DEPS)
+            plugin_project = discover_plugin_project_dir(workspace_dir=workspace_dir)
             imports = ["edge_tts", "miniaudio", "numpy", "scipy", "soundfile"] + (["mcp"] if include_mcp else []) + ["pytest"]
-            cmd = [uv_bin, "run", "--offline", "--python", DEFAULT_PYTHON_SPEC]
-            for dep in deps:
-                cmd.extend(["--with", dep])
-            cmd.extend(["python", "-c", f"import {', '.join(imports)}; print('wheels_ok')"])
-            ok, detail = probe_command(cmd, env=env, timeout=30)
-            checks["python_wheels"] = {
-                "ok": ok and "wheels_ok" in detail,
-                "detail": "cached & importable" if (ok and "wheels_ok" in detail) else f"not warmed in uv cache ({detail})",
-                "deps": deps,
-            }
+            if plugin_project is not None:
+                cmd = [
+                    uv_bin,
+                    "run",
+                    "--project",
+                    str(plugin_project),
+                    "--offline",
+                    "python",
+                    "-c",
+                    f"import {', '.join(imports)}; print('wheels_ok')",
+                ]
+                ok, detail = probe_command(cmd, env=env, timeout=30)
+                checks["python_wheels"] = {
+                    "ok": ok and "wheels_ok" in detail,
+                    "detail": (
+                        f"synced & importable ({plugin_project / 'pyproject.toml'})"
+                        if (ok and "wheels_ok" in detail)
+                        else f"not synced in uv project ({detail})"
+                    ),
+                    "project": str(plugin_project),
+                }
+            else:
+                deps = list(AUDIO_PYTHON_DEPS) + (list(MCP_PYTHON_DEPS) if include_mcp else []) + list(TEST_PYTHON_DEPS)
+                cmd = [uv_bin, "run", "--offline", "--python", DEFAULT_PYTHON_SPEC]
+                for dep in deps:
+                    cmd.extend(["--with", dep])
+                cmd.extend(["python", "-c", f"import {', '.join(imports)}; print('wheels_ok')"])
+                ok, detail = probe_command(cmd, env=env, timeout=30)
+                checks["python_wheels"] = {
+                    "ok": ok and "wheels_ok" in detail,
+                    "detail": "cached & importable" if (ok and "wheels_ok" in detail) else f"not warmed in uv cache ({detail})",
+                    "deps": deps,
+                }
         else:
             checks["python_wheels"] = {"ok": False, "detail": "uv unavailable", "deps": list(AUDIO_PYTHON_DEPS)}
 
@@ -425,10 +464,17 @@ def install_system_tool(
 
 
 def warm_python_wheels(env: dict[str, str], *, include_mcp: bool = True) -> None:
-    """Pre-download Python 3.12 + audio/DSP/MCP/pytest wheels into uv's global cache."""
+    """Sync plugin/pyproject.toml via uv (preferred) or fall back to pre-warming uv's global wheel cache."""
     uv_bin = find_executable("uv", env)
     if not uv_bin:
         raise RuntimeError("uv must be installed before warming Python wheels.")
+    plugin_project = discover_plugin_project_dir()
+    if plugin_project is not None:
+        cmd = [uv_bin, "sync", "--project", str(plugin_project)]
+        if (plugin_project / "uv.lock").is_file():
+            cmd.append("--frozen")
+        _run_install_cmd(cmd, env=env, desc=f"Sync uv project environment ({plugin_project / 'pyproject.toml'})")
+        return
     deps = list(AUDIO_PYTHON_DEPS) + (list(MCP_PYTHON_DEPS) if include_mcp else []) + list(TEST_PYTHON_DEPS)
     imports = ["edge_tts", "miniaudio", "numpy", "scipy", "soundfile"] + (["mcp"] if include_mcp else []) + ["pytest"]
     cmd = [uv_bin, "run", "--python", DEFAULT_PYTHON_SPEC]

@@ -69,8 +69,9 @@ Or copy `plugin/` into `~/.gemini/config/plugins/tech-video-studio`.
 本地终端一键全量确认命令（验证全部 Python 测试含 loopback HTTP，以及 Node.js / Remotion 测试）：
 
 ```bash
-# 1. 全量 Python 测试（含 loopback HTTP）
-uv run --python 3.12 --with pytest --with 'edge-tts>=7,<8' --with 'miniaudio>=1.60,<2' --with 'numpy>=2,<3' --with 'scipy>=1.14,<2' --with 'soundfile>=0.12.1,<1' --with 'mcp>=1.8.0,<2' pytest plugin/tests/ -q
+# 1. 同步 Python 依赖并运行全量 Python 测试（含 loopback HTTP）
+uv sync --project plugin
+uv run --project plugin pytest plugin/tests/ -q
 
 # 2. 全量 Node.js / Remotion 测试
 (cd plugin/skills/tech-video-production/assets/remotion-starter && npm install)

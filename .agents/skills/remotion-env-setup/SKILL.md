@@ -18,7 +18,7 @@ Use this skill to install, pre-warm, and verify **all** dependencies required to
 
 | Layer | Dependency | Version / Spec | Purpose |
 | :--- | :--- | :--- | :--- |
-| **System CLI** | `uv` | latest | Zero-venv Python runner (PEP 723 inline dependencies) |
+| **System CLI** | `uv` | latest | Python environment & lockfile manager (`plugin/pyproject.toml` + `plugin/uv.lock`) |
 | **System CLI** | `node` + `npm` | Node `>= 18` (20/22 LTS recommended) | Remotion CLI, bundler, persistent Chromium worker, TypeScript |
 | **System CLI** | `ffmpeg` + `ffprobe` | latest | Zero-drift H.264/AAC muxing, frame/A-V sync verification |
 | **System Fonts** | CJK Sans/Serif | macOS built-in (`PingFang SC`); Linux `fonts-noto-cjk` | Prevents tofu boxes (`□□□`) in Chinese subtitles/slides |
@@ -61,8 +61,9 @@ Use this skill to install, pre-warm, and verify **all** dependencies required to
 
 4. **Run Unit & Integration Tests (Optional Verification)** — once `uv` + `node` + `remotion-starter` are ready:
    ```bash
-   # Python UT & E2E suite (runs directly via uv with pinned mcp<2)
-   uv run --python 3.12 --with pytest --with 'edge-tts>=7,<8' --with 'miniaudio>=1.60,<2' --with 'numpy>=2,<3' --with 'scipy>=1.14,<2' --with 'soundfile>=0.12.1,<1' --with 'mcp>=1.8.0,<2' pytest plugin/tests/ -q
+   # Python UT & E2E suite (managed via plugin/pyproject.toml + plugin/uv.lock)
+   uv sync --project plugin
+   uv run --project plugin pytest plugin/tests/ -q
 
    # Node.js / Remotion UT suite
    node --test plugin/tests/*.mjs

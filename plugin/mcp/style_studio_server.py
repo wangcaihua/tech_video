@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.11,<3.14"
-# dependencies = [
-#   "mcp>=1.8.0,<2",
-# ]
-# ///
 """Tech Video Studio — Native Antigravity MCP App Server for Style Studio.
 
 Exposes:

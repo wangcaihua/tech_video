@@ -38,7 +38,7 @@ This unified skill covers both **audio-only voiceover mastering** and **GPU-acce
 
 ## Dependencies
 
-- **`uv`** (`uv` skill): Required to run both scripts via `uv run` (PEP 723 inline metadata auto-provisions `edge-tts`, `miniaudio`, `soundfile`, `numpy`, `scipy` on Python `>=3.11,<3.14`).
+- **`uv`** (`uv` skill): Required to run all scripts via `uv run --project "$PLUGIN_ROOT" --no-dev --frozen python ...` (single source of truth in `plugin/pyproject.toml` + `plugin/uv.lock` on Python `>=3.11,<3.14`).
 - **`ffmpeg` & `ffprobe`**: Required for video muxing (`-c:v copy -c:a aac`) and post-flight frame/A-V sync gates; optional for audio-only MP3/WAV/FLAC/OGG workflows.
 - **Node.js + Remotion 4.x**: Required only for video rendering (`video_pipeline.py`).
 
@@ -46,27 +46,28 @@ This unified skill covers both **audio-only voiceover mastering** and **GPU-acce
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-# Override SKILL or resolve it relative to your installed plugin directory
-SKILL="${SKILL:-$HOME/.gemini/config/plugins/tech-video-studio/skills/tech-video-production}"
+# Override PLUGIN_ROOT or resolve it relative to your installed plugin directory
+PLUGIN_ROOT="${PLUGIN_ROOT:-$HOME/.gemini/config/plugins/tech-video-studio}"
+SKILL="$PLUGIN_ROOT/skills/tech-video-production"
 
 # Bootstrap & Preflight
-uv run "$SKILL/scripts/stage_gate.py" init --project-dir ./my-course --theme dark-tech --install
-uv run "$SKILL/scripts/stage_gate.py" doctor --project-dir ./my-course
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/stage_gate.py" init --project-dir ./my-course --theme dark-tech --install
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/stage_gate.py" doctor --project-dir ./my-course
 
 # Route A: Audio-only build + zero-drift master WAV + inline 5-gate audit
-uv run "$SKILL/scripts/voiceover_master.py" build \
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/voiceover_master.py" build \
   --manifest src/data/storyboard.json --audio-dir public/audio \
   --master-wav public/audio/shots/master.wav \
   --output src/data/timeline.json --remotion-ts src/data/timeline.ts --run-audit
 
 # Route B: Video-only shot-level parallel GPU render (uses existing timeline.json + WAVs)
-uv run "$SKILL/scripts/video_pipeline.py" render-shots \
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/video_pipeline.py" render-shots \
   --project-dir . --composition ShotRenderer \
   --timeline src/data/timeline.json --audio-dir public/audio \
   --output out/course.mp4 --report out/render_report.json
 
 # Route C: Full concurrent A/V course pipeline (Bundle + TTS/DSP + Persistent GPU Pool + Ducking/LUFS)
-uv run "$SKILL/scripts/video_pipeline.py" concurrent \
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/video_pipeline.py" concurrent \
   --project-dir . --manifest src/data/storyboard.json \
   --chapter-sfx chime --target-lufs -14.0 \
   --audio-dir public/audio --output out/course.mp4 --report out/concurrent_report.json

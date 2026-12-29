@@ -54,7 +54,8 @@ def test_launcher_no_hardcoded_homebrew_python() -> None:
     content = LAUNCHER_PATH.read_text("utf-8")
     assert "/opt/homebrew/bin/python3.12" not in content
     assert "STYLE_STUDIO_PYTHON" in content
-    assert 'exec uv run --script "$PLUGIN_ROOT/mcp/style_studio_server.py" "$@"' in content
+    assert "UV_PROJECT_ENVIRONMENT" in content
+    assert 'exec uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$PLUGIN_ROOT/mcp/style_studio_server.py" "$@"' in content
 
 
 def test_launcher_bash_syntax_valid() -> None:
@@ -1273,9 +1274,13 @@ def test_launcher_missing_uv_exits_127_and_python_override_passes_flag(tmp_path:
     lines = proc_py.stdout.strip().splitlines()
     assert lines == [
         "run",
+        "--project",
+        str(PLUGIN_ROOT),
+        "--no-dev",
+        "--frozen",
         "--python",
         "/custom/python3.12",
-        "--script",
+        "python",
         str(SERVER_SCRIPT),
         "--styles-dir",
         "/tmp/demo-styles",
@@ -1291,7 +1296,11 @@ def test_launcher_missing_uv_exits_127_and_python_override_passes_flag(tmp_path:
     assert proc_default.returncode == 0, proc_default.stderr
     assert proc_default.stdout.strip().splitlines() == [
         "run",
-        "--script",
+        "--project",
+        str(PLUGIN_ROOT),
+        "--no-dev",
+        "--frozen",
+        "python",
         str(SERVER_SCRIPT),
         "--styles-dir",
         "/tmp/demo-styles",

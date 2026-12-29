@@ -8,12 +8,12 @@
 
 | 层级 | 依赖项 | 版本要求 | 用途 |
 | :--- | :--- | :--- | :--- |
-| 系统 CLI | `uv` | latest | 零虚拟环境运行 PEP 723 Python 脚本 |
+| 系统 CLI | `uv` | latest | 通过 `plugin/pyproject.toml` + `plugin/uv.lock` 统一管理 Python 环境 |
 | 系统 CLI | `node` + `npm` | Node `>= 18`（推荐 20/22 LTS） | Remotion CLI、打包器、常驻渲染 Worker、TypeScript |
 | 系统 CLI | `ffmpeg` + `ffprobe` | latest | 零漂移 H.264/AAC 封装与帧数/音画同步校验 |
 | 系统字体 | CJK 无衬线/衬线字体 | macOS 内置 `PingFang SC`；Linux 需 `fonts-noto-cjk` | 避免中文字幕/幻灯片出现豆腐块（`□□□`） |
 | Python 运行时 | Python（由 `uv` 管理） | `>= 3.11, < 3.14`（默认 `3.12`） | 运行门禁、TTS 母带、并发管线与 MCP 服务 |
-| Python 依赖 | `edge-tts`, `miniaudio`, `numpy`, `scipy`, `soundfile`, `mcp` | 由脚本 PEP 723 自动拉取 | TTS 合成、DSP 母带、Style Studio MCP |
+| Python 依赖 | `edge-tts`, `miniaudio`, `numpy`, `scipy`, `soundfile`, `mcp` | 由 `plugin/pyproject.toml` + `plugin/uv.lock` 统一锁定 | TTS 合成、DSP 母带、Style Studio MCP |
 | Remotion 核心 | `remotion`, `@remotion/cli`, `@remotion/renderer`, `react`, `typescript` | Remotion `4.0.242` | 1080p 视频合成与渲染 |
 | 浏览器内核 | Chrome Headless Shell | 由 `remotion browser ensure` 管理 | Remotion 无头渲染引擎 |
 
@@ -65,16 +65,17 @@ ln -s "$(pwd)/plugin" ~/.gemini/config/plugins/tech-video-studio
 以下三条路径共享同一套核心脚本（位于 `plugin/skills/tech-video-production/scripts/`）：
 
 ```bash
-SKILL="$(pwd)/plugin/skills/tech-video-production"
+PLUGIN_ROOT="$(pwd)/plugin"
+SKILL="$PLUGIN_ROOT/skills/tech-video-production"
 
 # 初始化新视频项目 & 环境自检
-uv run "$SKILL/scripts/stage_gate.py" init --project-dir ./my-course --theme dark-tech --install
-uv run "$SKILL/scripts/stage_gate.py" doctor --project-dir ./my-course
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/stage_gate.py" init --project-dir ./my-course --theme dark-tech --install
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/stage_gate.py" doctor --project-dir ./my-course
 ```
 
 ### Route A：纯音频配音合成与母带质检
 ```bash
-uv run "$SKILL/scripts/voiceover_master.py" build \
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/voiceover_master.py" build \
   --manifest src/data/storyboard.json \
   --audio-dir public/audio \
   --master-wav public/audio/shots/master.wav \
@@ -85,7 +86,7 @@ uv run "$SKILL/scripts/voiceover_master.py" build \
 
 ### Route B：纯视频分镜头 GPU 并行渲染（已有 `timeline.json` 与 `WAV`）
 ```bash
-uv run "$SKILL/scripts/video_pipeline.py" render-shots \
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/video_pipeline.py" render-shots \
   --project-dir . \
   --composition ShotRenderer \
   --timeline src/data/timeline.json \
@@ -96,7 +97,7 @@ uv run "$SKILL/scripts/video_pipeline.py" render-shots \
 
 ### Route C：端到端并发音视频全流程（推荐）
 ```bash
-uv run "$SKILL/scripts/video_pipeline.py" concurrent \
+uv run --project "$PLUGIN_ROOT" --no-dev --frozen python "$SKILL/scripts/video_pipeline.py" concurrent \
   --project-dir . \
   --manifest src/data/storyboard.json \
   --chapter-sfx chime \

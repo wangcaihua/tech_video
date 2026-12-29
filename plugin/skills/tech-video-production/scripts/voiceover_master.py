@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.11,<3.14"
-# dependencies = [
-#   "edge-tts>=7.0.0,<8.0.0",
-#   "miniaudio>=1.60,<2.0",
-#   "numpy>=2.0.0,<3.0.0",
-#   "scipy>=1.14.0,<2.0.0",
-#   "soundfile>=0.12.1,<1.0.0",
-# ]
-# ///
 """Broadcast-grade Edge TTS voiceover synthesis, in-process audio decoding,
 vectorized zero-cutoff PCM trimming, lookahead loudness leveling, lossless WAV
 assembly, and acoustic QA CLI.
