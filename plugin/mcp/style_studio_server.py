@@ -19,7 +19,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
-# Ensure sibling `style_store.py` is importable when launched via `uv run --script`.
+# Ensure sibling `style_store.py` is importable when launched via `uv run --project`.
 _MCP_DIR = Path(__file__).resolve().parent
 if str(_MCP_DIR) not in sys.path:  # pragma: no cover
     sys.path.insert(0, str(_MCP_DIR))

@@ -42,7 +42,7 @@ Both modes automatically size the worker pool (`6x c=2` on 12-core Apple Silicon
 - **Cache Independence Bonus**: Because `ShotRenderer` displays per-shot time / chapter progress (rather than global `totalFrames`), editing Shot 70 in a 45-min course **never invalidates Shots 01–69** (`~25–30 s` incremental rebuild).
 
 ```bash
-uv run <skill-dir>/scripts/video_pipeline.py concurrent \
+uv run --project <plugin-root> --no-dev --frozen python <skill-dir>/scripts/video_pipeline.py concurrent \
   --project-dir . \
   --manifest src/data/storyboard.json \
   --pronunciation-dict project-dict.json \
@@ -58,7 +58,7 @@ uv run <skill-dir>/scripts/video_pipeline.py concurrent \
 - Supports `--force-shots shot-10` (or `all`) and `--skip-bundle` for fast incremental shot fixes.
 
 ```bash
-uv run <skill-dir>/scripts/video_pipeline.py render-shots \
+uv run --project <plugin-root> --no-dev --frozen python <skill-dir>/scripts/video_pipeline.py render-shots \
   --project-dir . \
   --composition CourseExplainer \
   --timeline src/data/timeline.json \

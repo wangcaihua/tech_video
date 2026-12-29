@@ -13,7 +13,7 @@ Read this reference when handling TTS synthesis, pronunciation fixes, clipped en
 
 ### 1. `build` — Incremental TTS Synthesis, Mastering, Master WAV & Inline Audit
 ```bash
-uv run <skill-dir>/scripts/voiceover_master.py build \
+uv run --project <plugin-root> --no-dev --frozen python <skill-dir>/scripts/voiceover_master.py build \
   --manifest src/data/storyboard.json \
   --audio-dir public/audio \
   --master-wav public/audio/shots/master.wav \
@@ -32,7 +32,7 @@ uv run <skill-dir>/scripts/voiceover_master.py build \
 
 ### 2. `level` — Master Existing Audio Files (Without TTS)
 ```bash
-uv run <skill-dir>/scripts/voiceover_master.py level \
+uv run --project <plugin-root> --no-dev --frozen python <skill-dir>/scripts/voiceover_master.py level \
   --input raw_clips_dir/ \
   --output-wav mastered_wavs_dir/ \
   --target-rms -18.5 \
@@ -42,7 +42,7 @@ uv run <skill-dir>/scripts/voiceover_master.py level \
 
 ### 3. `audit` — Standalone 5-Gate Acoustic Integrity Check
 ```bash
-uv run <skill-dir>/scripts/voiceover_master.py audit \
+uv run --project <plugin-root> --no-dev --frozen python <skill-dir>/scripts/voiceover_master.py audit \
   --timeline src/data/timeline.json \
   --audio-dir public/audio \
   --max-rms-spread 0.8 \
