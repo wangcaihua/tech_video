@@ -500,6 +500,7 @@ def test_warm_python_wheels_and_run_install_cmd(monkeypatch: pytest.MonkeyPatch)
         mod.warm_python_wheels({})
 
     monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: "/usr/bin/uv")
+    monkeypatch.setattr(mod, "discover_plugin_project_dir", lambda workspace_dir=None: None)
     monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, **kwargs: executed.append(cmd))
     mod.warm_python_wheels({}, include_mcp=True)
     assert any("mcp" in arg for arg in executed[-1])
@@ -731,3 +732,35 @@ def test_install_remotion_skills_global_flag_and_linux_single_apt_update(
     mod.install_system_tool("ffmpeg", {}, apt_state=apt_state)
     apt_updates = [c for c in ran if c[-1] == "update"]
     assert len(apt_updates) == 1
+
+
+def test_discover_plugin_project_dir_and_warm_python_wheels_uses_uv_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_setup_mod()
+    plugin_proj = mod.discover_plugin_project_dir()
+    assert plugin_proj is not None
+    assert (plugin_proj / "pyproject.toml").is_file()
+    assert (plugin_proj / "uv.lock").is_file()
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/usr/bin/{name}")
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, *, env, cwd=None, desc: ran.append(cmd))
+
+    mod.warm_python_wheels({}, include_mcp=True)
+    assert ran == [["/usr/bin/uv", "sync", "--project", str(plugin_proj), "--frozen"]]
+
+
+def test_warm_python_wheels_falls_back_to_with_when_no_plugin_pyproject(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_setup_mod()
+    ran: list[list[str]] = []
+    monkeypatch.setattr(mod, "discover_plugin_project_dir", lambda workspace_dir=None: None)
+    monkeypatch.setattr(mod, "find_executable", lambda name, env, project_dir=None: f"/usr/bin/{name}")
+    monkeypatch.setattr(mod, "_run_install_cmd", lambda cmd, *, env, cwd=None, desc: ran.append(cmd))
+
+    mod.warm_python_wheels({}, include_mcp=True)
+    assert len(ran) == 1
+    assert ran[0][:4] == ["/usr/bin/uv", "run", "--python", mod.DEFAULT_PYTHON_SPEC]
+    assert "--with" in ran[0]
